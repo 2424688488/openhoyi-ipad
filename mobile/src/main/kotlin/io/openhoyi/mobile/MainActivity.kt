@@ -1,0 +1,962 @@
+package io.openhoyi.mobile
+
+import android.content.ComponentName
+import android.content.Intent
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.Manifest
+import android.content.pm.PackageManager
+import android.content.ServiceConnection
+import android.os.Bundle
+import android.os.IBinder
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.WindowInsets
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.Toast
+import android.content.SharedPreferences
+import android.app.AlertDialog
+import androidx.activity.OnBackPressedCallback
+import androidx.fragment.app.Fragment
+import androidx.lifecycle.Lifecycle
+import io.openhoyi.session.DeviceRole
+import io.openhoyi.session.DeviceState
+
+/** One window owns task navigation and the existing process-wide device service connection. */
+class MainActivity : ThemedActivity() {
+    private lateinit var frame: TaskPageFrame
+    private lateinit var shellStatus: TaskShellStatusView
+    private var destination = TaskDestination.BREW
+    private var extractionVisible = false
+    private var extractionSlot = 7
+    private var pendingShow = false
+    private var pendingAiCurveReference: String? = null
+    private var aiCurveReturnToChat = false
+    private var pageId = View.generateViewId()
+    private var liveServiceRevision = 0L
+    private var service: MobileService? = null
+        set(value) {
+            if (field !== value) liveServiceRevision++
+            field = value
+        }
+    private val bound: Boolean get() = serviceBinding.bound
+    private val serviceBinding: VisibleServiceBinding by lazy {
+        VisibleServiceBinding((application as MobileApplication).serviceAvailability,
+            bind = { create ->
+                val accepted = bindService(Intent(this, MobileService::class.java), connection,
+                    if (create) BIND_AUTO_CREATE else 0)
+                // Android retains the dispatcher even when no existing service accepted the bind.
+                if (!accepted) unbindService(connection)
+                accepted
+            },
+            unbind = { unbindService(connection) },
+            onReleased = { service = null; publishService() },
+            onAvailable = {
+                // Binding can precede onStartCommand. Re-evaluate once the owner really runs.
+                if (service?.running == true) {
+                    service?.ensureKnownDevices()
+                    if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID) drainManualBleAction()
+                    else if(reconnectCoffeeAfterBind){reconnectCoffeeAfterBind=false;reconnectCoffee()}
+                    publishService()
+                }
+            })
+    }
+    private var scanAfterBind = false
+    private var scanOwnerAfterBind: Any? = null
+    private var reconnectScaleAfterBind: Pair<String, String>? = null
+    private var reconnectCoffeeAfterBind=false
+    private var manualBleDeadline=0L
+    private var manualCoffeeAfterSleep=false
+    private var manualCoffeeAddress:String?=null
+    private var foreground = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val shellRefresh = object : Runnable {
+        override fun run() {
+            shortcutStart?.allows()
+            if (::shellStatus.isInitialized) shellStatus.present(service)
+            scheduleManualExtraction()
+            if (foreground) handler.postDelayed(this, 250)
+        }
+    }
+    private var shortcutStart: ShortcutStartPermit? = null
+    private val shortcutPreferences by lazy { ShortcutStartPreferences(this) }
+    private var stopShortcutPreferenceObserver: (() -> Unit)? = null
+    private val shortcutPreferenceFiles by lazy {
+        listOf("presets", "curves", "devices").map { getSharedPreferences(it, MODE_PRIVATE) }
+    }
+    private var livePresetRevision = 0L
+    private val livePresetKeys = LiveShortcutChoice.slots.map(PresetSlots::key).toSet()
+    private val shortcutPreferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        if (prefs === shortcutPreferenceFiles[0] && (key == null || key in livePresetKeys)) livePresetRevision++
+        revokeShortcutStart()
+    }
+    internal fun revokeShortcutStart() { shortcutStart?.revoke(); shortcutStart = null }
+    private val subscribers = mutableSetOf<(MobileService?) -> Unit>()
+    private val transientDialogs = mutableListOf<AlertDialog>()
+    internal fun trackDialog(dialog: AlertDialog) { transientDialogs += dialog }
+    private fun dismissTransientDialogs() { transientDialogs.forEach { it.dismiss() }; transientDialogs.clear() }
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            if (!bound) return // Ignore a delivery after the visible binding lease was released.
+            service = (binder as MobileService.LocalBinder).service
+            service?.ensureKnownDevices()
+            if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID)drainManualBleAction()
+            else {
+                if(reconnectCoffeeAfterBind && service?.running==true){reconnectCoffeeAfterBind=false;reconnectCoffee()}
+                reconnectScaleAfterBind?.let { (address, protocol) ->
+                    reconnectScaleAfterBind = null
+                    service?.connectScale(address, protocol)
+                }
+                if (scanAfterBind) {
+                    val owner = scanOwnerAfterBind
+                    scanAfterBind = false; scanOwnerAfterBind = null
+                    service?.scan(owner)
+                }
+            }
+            publishService()
+        }
+        override fun onServiceDisconnected(name: ComponentName) {
+            if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID)clearManualBleActions()
+            service = null; publishService()
+        }
+        override fun onBindingDied(name: ComponentName) { releaseServiceBinding() }
+        override fun onNullBinding(name: ComponentName) { releaseServiceBinding() }
+    }
+
+    internal fun observeService(observer: (MobileService?) -> Unit) {
+        subscribers += observer
+        observer(service)
+    }
+    internal fun removeServiceObserver(observer: (MobileService?) -> Unit) { subscribers -= observer }
+    private fun publishService() {
+        shortcutStart?.allows()
+        subscribers.toList().forEach { it(service) }
+        if (::shellStatus.isInitialized) shellStatus.present(service)
+    }
+
+    internal override val extractionPageHost: ExtractionPageHost = object : ExtractionPageHost {
+        override val observeOnly get() = isAutomaticManualExtraction &&
+            (service?.manualShotActive == true || service?.manualTerminalOutcome == ManualShotPresentationGate.Outcome.UNKNOWN)
+        override val allowAutomaticPermissionPrompt get() = !isAutomaticManualExtraction
+        override fun observeService(observer:(MobileService?)->Unit) = this@MainActivity.observeService(observer)
+        override fun removeServiceObserver(observer:(MobileService?)->Unit) = this@MainActivity.removeServiceObserver(observer)
+        override fun select(destination:TaskDestination) = this@MainActivity.select(destination)
+        override fun revokeShortcutStart() = this@MainActivity.revokeShortcutStart()
+        override fun liveShortcutChoices() = this@MainActivity.liveShortcutChoices()
+        override fun liveShortcutSession(fragment:ExtractionFragment) = this@MainActivity.liveShortcutSession(fragment)
+        override fun liveShortcutBlock(fragment:ExtractionFragment,session:LiveShortcutSession<MobileService>?) =
+            this@MainActivity.liveShortcutBlock(fragment,session)
+        override fun openLiveShortcut(fragment:ExtractionFragment,session:LiveShortcutSession<MobileService>,choice:LiveShortcutChoice) =
+            this@MainActivity.openLiveShortcut(fragment,session,choice)
+    }
+
+    private val manualGate get() = (application as MobileApplication).manualShotPresentation
+    private var manualEntryId: String? = null
+    internal val isAutomaticManualExtraction get() = extractionVisible && manualEntryId != null
+    private var manualEntryUntouched = false
+    private var topResumed = android.os.Build.VERSION.SDK_INT < 29
+    private val manualRouteTick = Runnable { presentManualExtraction() }
+    private val onManualGateChanged: () -> Unit = ::scheduleManualExtraction
+
+    private fun scheduleManualExtraction() {
+        handler.removeCallbacks(manualRouteTick)
+        handler.post(manualRouteTick)
+    }
+
+    private fun presentManualExtraction() {
+        if (!foreground || !topResumed || !hasWindowFocus() || isFinishing || redirectedRoot ||
+            lifecycle.currentState != Lifecycle.State.RESUMED || supportFragmentManager.isStateSaved ||
+            getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked == true ||
+            getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
+            service?.running != true) return
+        val entry = manualEntryId
+        val entryOutcome = entry?.let(manualGate::terminalFor)?.outcome
+        if (manualEntryUntouched && entry != null && extractionVisible && entry != manualGate.activeId &&
+            entryOutcome == null && service?.chartCurveId == "manual") {
+            restoreManualEntryOrigin()
+            return
+        }
+        val shot = manualGate.activeId ?: return
+        if (service?.manualChartIdentity!=shot) return
+        if (!manualGate.eligible(shot, true) || manualGate.hasWindowOffer(shot)) return
+        if (extractionVisible) {
+            // An existing extraction is already presenting the manual sample. Never replace its selection.
+            if (supportFragmentManager.primaryNavigationFragment is ExtractionFragment && manualGate.claim(shot,true) &&
+                manualEntryId != null && manualEntryId != shot) {
+                manualEntryId=shot
+                manualEntryUntouched=false
+            }
+            return
+        }
+        revokeShortcutStart()
+        extractionOrigin = destination
+        extractionVisible = true
+        manualEntryId = shot
+        extractionSlot = 7
+        manualEntryUntouched = true
+        destination = TaskDestination.BREW
+        // Reuse the retained extraction page directly; showExtraction/routeShortcut may select a recipe.
+        showCurrent()
+        if (supportFragmentManager.primaryNavigationFragment is ExtractionFragment) manualGate.claim(shot, true)
+    }
+
+    private fun restoreManualEntryOrigin() {
+        extractionVisible = false
+        destination = extractionOrigin ?: TaskDestination.BREW
+        extractionOrigin = null
+        manualEntryId = null
+        manualEntryUntouched = false
+        showCurrent()
+        // A newer live cup (if already observed) can be presented independently on the next turn.
+        scheduleManualExtraction()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) scheduleManualExtraction()
+    }
+
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        topResumed = isTopResumedActivity
+        if (topResumed) scheduleManualExtraction()
+    }
+
+    internal val currentService get() = service
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (manualEntryId != null) manualEntryUntouched = false
+        if(foreground)service?.requestCoffeeRecoverySoon()
+    }
+    internal fun reconnectCoffee() = reconnectCoffee(afterSleep = false)
+    private fun reconnectAfterSleep() {
+        // Recheck on click: a stale rendered button must not interrupt a newer operation.
+        if (service?.canReconnectAfterSleep != true) { shellStatus.present(service); return }
+        reconnectCoffee(afterSleep = true)
+    }
+    private fun reconnectCoffee(afterSleep: Boolean) {
+        val address=getSharedPreferences("devices",MODE_PRIVATE).getString("coffee",null)
+            ?.takeIf(BluetoothAdapter::checkBluetoothAddress)
+        if(address==null){openSettingsSection("devices");return}
+        if(missingBle().isNotEmpty()){
+            openSettingsSection("devices")
+            Toast.makeText(this,getString(R.string.coffee_connection_permission_hint),Toast.LENGTH_LONG).show();return
+        }
+        val bluetoothReady=runCatching {getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled==true}.getOrDefault(false)
+        if(!bluetoothReady){
+            openSettingsSection("devices")
+            Toast.makeText(this,getString(R.string.coffee_connection_bluetooth_hint),Toast.LENGTH_LONG).show();return
+        }
+        val owner=service
+        if(owner==null || !owner.running){
+            if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID) {
+                beginManualBleAction()
+                manualCoffeeAfterSleep=afterSleep
+                manualCoffeeAddress=address
+            }
+            reconnectCoffeeAfterBind=true
+            try {
+                startForegroundService(Intent(this,MobileService::class.java))
+                bindCreated()
+                if(!bound)reconnectCoffeeAfterBind=false
+            }catch(_:RuntimeException){reconnectCoffeeAfterBind=false;openSettingsSection("devices")}
+            return
+        }
+        if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID)clearManualBleActions()
+        when(if (afterSleep) owner.reconnectAfterSleep(address) else owner.connectRememberedCoffee(address)){
+            RememberedCoffeeConnection.PASSWORD_REQUIRED -> {
+                openSettingsSection("devices")
+                Toast.makeText(this,getString(R.string.coffee_connection_password_hint),Toast.LENGTH_LONG).show()
+            }
+            RememberedCoffeeConnection.BLOCKED -> {
+                val reason=owner.snapshot.messageForDisplay {id,args->getString(id,*args)}
+                    .ifBlank {getString(R.string.coffee_connection_blocked_hint)}
+                Toast.makeText(this,reason,Toast.LENGTH_LONG).show()
+            }
+            RememberedCoffeeConnection.STARTED -> Unit
+        }
+        shellStatus.present(service)
+    }
+    private fun sleepNow() {
+        service?.enterSleepNow()?.let { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() }
+        shellStatus.present(service)
+    }
+    private fun openScale() {
+        if (service?.snapshot?.scaleState == DeviceState.READY) select(TaskDestination.SCALE)
+        else startActivity(Intent(this, ScaleConnectionActivity::class.java))
+    }
+    private fun disconnectScale() {
+        service?.disconnect(DeviceRole.BOOKOO)
+        shellStatus.present(service)
+    }
+    private fun reconnectScale() {
+        if (service?.snapshot?.scaleState == DeviceState.UNSUPPORTED) {
+            openScale()
+            return
+        }
+        val prefs = getSharedPreferences("devices", MODE_PRIVATE)
+        val remembered = io.openhoyi.session.ScaleSelectionPolicy.remembered(
+            prefs.getString("scale", null), prefs.getString("scaleProtocol", null))
+            ?.takeIf { BluetoothAdapter.checkBluetoothAddress(it.address) }
+        if (remembered == null) { openScale(); return }
+        if (missingBle().isNotEmpty()) { openScale(); return }
+        val owner = service
+        if (owner != null && (!BuildConfig.MANUAL_REAL_BLE_EXISTING_ID || owner.running)) {
+            if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID)clearManualBleActions()
+            owner.connectScale(remembered.address, remembered.protocolId)
+        } else {
+            if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID)beginManualBleAction()
+            reconnectScaleAfterBind = remembered.address to remembered.protocolId
+            if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID) {
+                // This callsite is the explicit user-tapped reconnect, not Activity startup.
+                try {
+                    startForegroundService(Intent(this,MobileService::class.java))
+                    bindCreated()
+                    if(!bound)clearManualBleActions()
+                } catch(_:RuntimeException) {
+                    clearManualBleActions()
+                    openScale()
+                }
+            } else if (!startRememberedScaleService()) reconnectScaleAfterBind = null
+        }
+    }
+    private fun beginManualBleAction() {
+        clearManualBleActions()
+        manualBleDeadline=android.os.SystemClock.elapsedRealtime()+2500L
+    }
+    private fun drainManualBleAction() {
+        if(!foreground || android.os.SystemClock.elapsedRealtime()>=manualBleDeadline) {
+            clearManualBleActions()
+            return
+        }
+        val owner=service?.takeIf {it.running} ?: return
+        val target=reconnectScaleAfterBind
+        val coffee=reconnectCoffeeAfterBind
+        val afterSleep=manualCoffeeAfterSleep
+        val coffeeAddress=manualCoffeeAddress
+        val scan=scanAfterBind
+        val scanOwner=scanOwnerAfterBind
+        clearManualBleActions() // One actual dispatch, not a retained replay across binding.
+        when {
+            target!=null -> owner.connectScale(target.first,target.second)
+            coffee -> if(coffeeAddress!=null && coffeeAddress==getSharedPreferences("devices",MODE_PRIVATE).getString("coffee",null))
+                reconnectCoffee(afterSleep)
+            scan -> owner.scan(scanOwner)
+        }
+    }
+    private fun clearManualBleActions() {
+        scanAfterBind=false
+        scanOwnerAfterBind=null
+        reconnectCoffeeAfterBind=false
+        reconnectScaleAfterBind=null
+        manualCoffeeAfterSleep=false
+        manualCoffeeAddress=null
+        manualBleDeadline=0L
+    }
+    internal fun releaseServiceBinding() {
+        if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID)clearManualBleActions()
+        serviceBinding.release()
+    }
+
+    private fun bindExisting() { serviceBinding.bindExisting() }
+    private fun bindCreated() { serviceBinding.bindCreated() }
+    private fun startRememberedScaleService(): Boolean {
+        if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID)return false
+        if (BuildConfig.MOCK_MODE) {
+            startService(Intent(this, MobileService::class.java))
+            bindCreated()
+            return bound
+        }
+        val prefs = getSharedPreferences("devices", MODE_PRIVATE)
+        val selection = io.openhoyi.session.ScaleSelectionPolicy.remembered(
+            prefs.getString("scale", null), prefs.getString("scaleProtocol", null))
+            ?.takeIf { BluetoothAdapter.checkBluetoothAddress(it.address) }
+        val knownCoffee = MobileService.hasRememberedCoffee(this)
+        val auto=(application as MobileApplication).autoConnect
+        val knownScale=selection!=null && (reconnectScaleAfterBind!=null || auto.enabled(DeviceRole.BOOKOO)&&!auto.paused(DeviceRole.BOOKOO))
+        if (!knownScale && !knownCoffee) return false
+        if (missingBle().isNotEmpty()) return false
+        val adapter = getSystemService(BluetoothManager::class.java)?.adapter ?: return false
+        return try {
+            if (!adapter.isEnabled) false else {
+                startForegroundService(Intent(this, MobileService::class.java).setAction(
+                    if (knownCoffee) MobileService.AUTO_KNOWN_DEVICES else MobileService.AUTO_SCALE))
+                bindCreated(); bound
+            }
+        } catch (_: RuntimeException) { false }
+    }
+    internal fun missingBle(): List<String> = (if (android.os.Build.VERSION.SDK_INT >= 31)
+        listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        else listOf(Manifest.permission.ACCESS_FINE_LOCATION)).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+    internal fun ensureServiceForScan(owner: Any? = null): Boolean {
+        if (service?.running == true) {
+            if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID)clearManualBleActions()
+            service?.scan(owner); return true
+        }
+        return try {
+            if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID) {
+                if(!foreground)return false
+                beginManualBleAction()
+            }
+            if (BuildConfig.MOCK_MODE) startService(Intent(this, MobileService::class.java))
+            else startForegroundService(Intent(this, MobileService::class.java))
+            scanAfterBind = true
+            scanOwnerAfterBind = owner
+            bindCreated()
+            if (!bound) { scanAfterBind = false; scanOwnerAfterBind = null }
+            bound
+        } catch (_: RuntimeException) { scanAfterBind = false; scanOwnerAfterBind = null; false }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        pendingAiCurveReference = savedInstanceState?.getString(AiCurveLibraryRoute.EXTRA_CARD)
+        aiCurveReturnToChat = !isTaskRoot && (savedInstanceState?.getBoolean(AiCurveLibraryRoute.EXTRA_RETURN_TO_CHAT) ?: false)
+        shortcutPreferenceFiles.forEach { it.registerOnSharedPreferenceChangeListener(shortcutPreferenceListener) }
+        stopShortcutPreferenceObserver = shortcutPreferences.observe(::revokeShortcutStart)
+        destination = (savedInstanceState?.getString(STATE_DESTINATION)
+            ?: intent.getStringExtra(EXTRA_INITIAL_DESTINATION))?.let { runCatching { TaskDestination.valueOf(it) }.getOrNull() }
+            ?: TaskDestination.BREW
+        pageId = savedInstanceState?.getInt(STATE_PAGE_ID) ?: pageId
+        extractionVisible = savedInstanceState?.getBoolean(STATE_EXTRACTION)
+            ?: intent.getBooleanExtra(EXTRA_OPEN_EXTRACTION, false)
+        extractionOrigin=savedInstanceState?.getString("extractionOrigin")?.let {runCatching {TaskDestination.valueOf(it)}.getOrNull()}
+        manualEntryId = savedInstanceState?.getString("manualExtractionEntry")
+        manualEntryUntouched = savedInstanceState?.getBoolean("manualExtractionUntouched") == true
+        // A killed process has no process-local observation ownership to restore.
+        if (manualEntryId != null && manualEntryId != manualGate.activeId &&
+            manualGate.terminalFor(requireNotNull(manualEntryId)) == null) {
+            if (manualEntryUntouched) {
+                extractionVisible = false
+                destination = extractionOrigin ?: TaskDestination.BREW
+                extractionOrigin = null
+            }
+            manualEntryId = null
+            manualEntryUntouched = false
+        }
+        extractionSlot = savedInstanceState?.getInt(STATE_EXTRACTION_SLOT)
+            ?: intent.getIntExtra(PresetSlots.EXTRA_SLOT, 7)
+        scaleSettingsReturn = savedInstanceState?.getBoolean("settingsScaleReturn") ?: false
+        settingsOrigin=savedInstanceState?.getString("settingsOrigin")?.let { runCatching {TaskDestination.valueOf(it)}.getOrNull() }
+        val style = TaskProductVisualStyle(this)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(style.page)
+            setOnApplyWindowInsetsListener { view, insets ->
+                if (android.os.Build.VERSION.SDK_INT >= 30) {
+                    val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                    view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
+                } else {
+                    @Suppress("DEPRECATION")
+                    view.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop,
+                        insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
+                }
+                insets
+            }
+        }
+        frame = TaskPageFrame.host(this, style, { destination }, ::select)
+        shellStatus = TaskShellStatusView(this, ::sleepNow, ::openScale, ::reconnectScale, ::disconnectScale, ::reconnectCoffee, ::reconnectAfterSleep)
+        frame.installShellStatus(shellStatus)
+        root.addView(frame, LinearLayout.LayoutParams(-1, 0, 1f))
+        val container = FrameLayout(this).apply { id = pageId; tag = "task-tab-content" }
+        frame.pageContent.addView(container, LinearLayout.LayoutParams(-1, 0, 1f))
+        setContentView(root)
+        check(findViewById<View>(pageId) === container) { "Task page container must be attached before Fragment restoration" }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { navigateBack() }
+        })
+        if (savedInstanceState == null && extractionVisible) {
+            val routed = routeShortcut(extractionSlot)
+            if (routed == null) { extractionVisible = false; destination = TaskDestination.BREW }
+            else extractionSlot = routed
+        }
+        showCurrent()
+        if (savedInstanceState == null) {
+            routeAiCurveLibrary(intent)
+            routeHistorySource(intent)
+            intent.getStringExtra("settingsSection")?.let(::openSettingsSection)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        serviceBinding.start()
+        if (!startRememberedScaleService()) bindExisting()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) leaveCurvePreparation()
+        serviceBinding.stop()
+        super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as MobileApplication).autoConnect.refresh()
+        if(service==null) { if(!startRememberedScaleService())bindExisting() }
+        foreground = true
+        handler.post(shellRefresh)
+    }
+    override fun onPause() {
+        if(BuildConfig.MANUAL_REAL_BLE_EXISTING_ID)clearManualBleActions()
+        manualGate.unobserve(onManualGateChanged)
+        handler.removeCallbacks(manualRouteTick)
+        revokeShortcutStart()
+        foreground = false
+        handler.removeCallbacks(shellRefresh)
+        dismissTransientDialogs()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        revokeShortcutStart()
+        shortcutPreferenceFiles.forEach { it.unregisterOnSharedPreferenceChangeListener(shortcutPreferenceListener) }
+        stopShortcutPreferenceObserver?.invoke(); stopShortcutPreferenceObserver = null
+        super.onDestroy()
+    }
+
+    private fun tag(destination: TaskDestination) = "root:${destination.name}"
+    private fun create(destination: TaskDestination): Fragment = when (destination) {
+        TaskDestination.BREW -> HomeFragment()
+        TaskDestination.CURVES -> CurveFragment()
+        TaskDestination.HISTORY -> HistoryFragment()
+        TaskDestination.BEANS -> BeanInventoryFragment()
+        TaskDestination.SCALE -> ScaleFragment()
+        TaskDestination.SETTINGS -> AppSettingsFragment()
+    }
+
+    private var extractionOrigin:TaskDestination?=null
+    private var settingsOrigin:TaskDestination?=null
+    private var scaleSettingsReturn = false
+    internal fun openSettingsSection(key: String) {
+        val origin=destination.takeIf {it!=TaskDestination.SETTINGS}
+        select(TaskDestination.SETTINGS)
+        if(origin!=null)settingsOrigin=origin
+        (supportFragmentManager.primaryNavigationFragment as? AppSettingsFragment)?.openSection(key)
+    }
+    internal fun openScaleFromSettings() {
+        select(TaskDestination.SCALE)
+        scaleSettingsReturn = true
+    }
+    internal fun select(next: TaskDestination) {
+        if (aiCurveReturnToChat && next != TaskDestination.CURVES) {
+            aiCurveReturnToChat = false
+            // Let the origin close itself and route to the ordinary shell. CLEAR_TOP here
+            // would match this temporary MainActivity instead of the shell below the chat.
+            setResult(RESULT_OK, Intent().putExtra(AiCurveLibraryRoute.EXTRA_EXIT_DESTINATION, next.name))
+            finish()
+            return
+        }
+        revokeShortcutStart()
+        if (next == destination && !extractionVisible) return
+        if (extractionVisible && manualEntryId == null) leaveCurvePreparation()
+        manualEntryId = null
+        manualEntryUntouched = false
+        scaleSettingsReturn = false
+        settingsOrigin = null
+        extractionOrigin = null
+        dismissTransientDialogs()
+        destination = next
+        extractionVisible = false
+        showCurrent()
+    }
+
+    /** Navigation only: custom shortcuts select the saved recipe and retain wire slot 7. */
+    private fun routeShortcut(slot: Int): Int? {
+        if (slot !in 1..5) return 7
+        val stored = getSharedPreferences("presets", MODE_PRIVATE).getString(PresetSlots.key(slot), null)
+        return when (val route = PresetSlots.route(slot, stored, (application as MobileApplication).curves)) {
+            is PresetSlots.Route.Ready -> {
+                if (route.selectCurve) getSharedPreferences("curves", MODE_PRIVATE).edit()
+                    .putString("selected", route.curveId).apply()
+                route.wireSlot
+            }
+            PresetSlots.Route.Missing, PresetSlots.Route.Unavailable -> {
+                Toast.makeText(this, getString(R.string.curve_slot_unavailable), Toast.LENGTH_LONG).show()
+                null
+            }
+        }
+    }
+
+    /** Explicit Home shortcut taps only. All other navigation remains inert. */
+    internal fun openShortcut(slot: Int) {
+        PresetSlots.requireSlot(slot)
+        if (!foreground || supportFragmentManager.isStateSaved || extractionVisible || destination != TaskDestination.BREW) return
+        revokeShortcutStart()
+        val stored = getSharedPreferences("presets", MODE_PRIVATE).getString(PresetSlots.key(slot), null)
+        val library = (application as MobileApplication).curves
+        if (PresetSlots.curveId(slot, stored, library) == PresetSlots.EMPTY) {
+            select(TaskDestination.CURVES)
+            return
+        }
+        val route = PresetSlots.route(slot, stored, library) as? PresetSlots.Route.Ready
+            ?: run { Toast.makeText(this, R.string.curve_slot_unavailable, Toast.LENGTH_LONG).show(); return }
+        launchHomeCurve(slot, route) {
+            getSharedPreferences("presets", MODE_PRIVATE).getString(PresetSlots.key(slot), null) == stored &&
+                PresetSlots.route(slot, stored, library) == route
+        }
+    }
+
+    internal fun lastCurveReference(): HomeLastCurve.Reference? {
+        val app = application as MobileApplication
+        // Loading history migrates positively observed uses into the permanent ledger first.
+        val history = runCatching { app.history }.getOrNull() ?: return null
+        val ledger = app.curveUsageResult.getOrNull() ?: return null
+        val recent = history.entries.firstOrNull { it.curveId != "manual" && it.observedRunning }
+            ?.let { CurveUsage(it.id, it.curveId, it.startedAtMs) }
+        return HomeLastCurve.Reference(ledger.latest(), recent)
+    }
+
+    internal fun resolveLastCurve(reference: HomeLastCurve.Reference? = lastCurveReference()): HomeLastCurve {
+        val app = application as MobileApplication
+        return reference?.let { HomeLastCurve.from(it.latest, app.curves.items, it.recentObserved, app.curves::canStart) }
+            ?: HomeLastCurve.DataUnavailable
+    }
+
+    internal fun openLastCurve(ready: HomeLastCurve.Ready, reference: HomeLastCurve.Reference) {
+        if (!foreground || supportFragmentManager.isStateSaved || extractionVisible || destination != TaskDestination.BREW) return
+        revokeShortcutStart()
+        if (lastCurveReference() != reference || resolveLastCurve(reference) != ready) return
+        // Slot 7 re-resolves the committed selection in the fragment and service.
+        if (!getSharedPreferences("curves", MODE_PRIVATE).edit().putString("selected", ready.item.id).commit()) {
+            Toast.makeText(this, R.string.task_brew_usage_unavailable, Toast.LENGTH_LONG).show()
+            return
+        }
+        launchHomeCurve(7, PresetSlots.Route.Ready(ready.item.id, 7, true)) {
+            lastCurveReference() == reference && resolveLastCurve(reference) == ready
+        }
+    }
+
+    private sealed interface ShortcutEntry {
+        data class Home(val sourceSlot: Int) : ShortcutEntry
+        data class Live(val fragment: ExtractionFragment) : ShortcutEntry
+    }
+
+    internal fun liveShortcutChoices(): List<LiveShortcutChoice> =
+        LiveShortcutChoice.slots.map(::liveShortcutChoice)
+
+    private fun liveShortcutChoice(slot: Int): LiveShortcutChoice {
+        val library = (application as MobileApplication).curves
+        val presets = getSharedPreferences("presets", MODE_PRIVATE)
+        val stored = presets.getString(PresetSlots.key(slot), null)
+        val id = PresetSlots.curveId(slot, stored, library)
+        val item = library.find(id)
+        return LiveShortcutChoice(slot, stored, id, item,
+            (PresetSlots.route(slot, stored, library) as? PresetSlots.Route.Ready)
+                ?.takeIf { item != null && library.canStart(item) })
+    }
+
+    internal fun liveShortcutSession(fragment: ExtractionFragment): LiveShortcutSession<MobileService>? {
+        if (!isLiveShortcutContext(fragment)) return null
+        val owner = service ?: return null
+        val device = owner.shortcutDeviceIdentity ?: return null
+        return LiveShortcutSession(owner, device, liveServiceRevision, livePresetRevision, liveShortcutLibraryRevision())
+    }
+
+    private fun liveShortcutLibraryRevision() = (application as MobileApplication).customCurvesResult.getOrNull()?.revision
+
+    private fun matchesLiveShortcutSession(session: LiveShortcutSession<MobileService>): Boolean =
+        session.matches(service, service?.shortcutDeviceIdentity, liveServiceRevision, livePresetRevision, liveShortcutLibraryRevision())
+
+    internal fun liveShortcutBlock(fragment: ExtractionFragment, session: LiveShortcutSession<MobileService>? = null): String? {
+        if (!isLiveShortcutContext(fragment)) return getString(R.string.shortcut_start_cancelled)
+        val owner = service ?: return getString(R.string.service_unavailable)
+        if (!owner.running || owner.snapshot.coffeeState != DeviceState.READY || owner.shortcutDeviceIdentity == null)
+            return getString(R.string.service_unavailable)
+        if (session != null && !matchesLiveShortcutSession(session)) return getString(R.string.shortcut_start_cancelled)
+        return LiveShortcutChoice.operationBlock(getString(R.string.extraction_shortcuts_busy),
+            ShotGate.active(owner.shotState), owner.manualShotActive, owner.scalePreflight,
+            owner.brewPreparationState != io.openhoyi.session.BrewPreparation.State.IDLE,
+            shortcutStart?.pending() == true, owner.tareStartBlock, owner.machineControlSafetyMessage)
+    }
+
+    private fun isLiveShortcutContext(fragment: ExtractionFragment): Boolean =
+        foreground && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            !supportFragmentManager.isStateSaved && extractionVisible &&
+            supportFragmentManager.primaryNavigationFragment === fragment && fragment.shortcutStartVisible
+
+    internal fun openLiveShortcut(fragment: ExtractionFragment, session: LiveShortcutSession<MobileService>, shown: LiveShortcutChoice) {
+        if (!isLiveShortcutContext(fragment)) return
+        // A chooser race during an active shot is inert. Do not cover the now-primary STOP
+        // with a queued toast about starting; the button itself is already disabled.
+        service?.let { owner ->
+            if (ShotGate.active(owner.shotState) || owner.manualShotActive || owner.scalePreflight) return
+        }
+        liveShortcutBlock(fragment, session)?.let {
+            Toast.makeText(this, it, Toast.LENGTH_LONG).show(); return
+        }
+        if (shown.slot !in LiveShortcutChoice.slots) return
+        val route = shown.route?.takeIf { liveShortcutChoice(shown.slot) == shown }
+            ?: run { Toast.makeText(this, R.string.curve_slot_unavailable, Toast.LENGTH_LONG).show(); return }
+        launchShortcut(ShortcutEntry.Live(fragment), route) {
+            matchesLiveShortcutSession(session) && liveShortcutChoice(shown.slot) == shown
+        }
+    }
+
+    private fun launchHomeCurve(sourceSlot: Int, route: PresetSlots.Route.Ready, sourceValid: () -> Boolean) =
+        launchShortcut(ShortcutEntry.Home(sourceSlot), route, sourceValid)
+
+    /** Only explicit entry taps reach dispatch. Restoring a selection never restores a permit. */
+    private fun launchShortcut(entry: ShortcutEntry, route: PresetSlots.Route.Ready, sourceValid: () -> Boolean) {
+        val requestedAt = MobileMonotonicClock.elapsedRealtime()
+        val owner = service
+        val library = (application as MobileApplication).curves
+        val expected = owner?.let { library.resolve(route.curveId, it.snapshot.scaleState == DeviceState.READY, route.wireSlot) }
+        val expectedItem = library.find(route.curveId)
+        val app = application as MobileApplication
+        val curveRevision = app.customCurvesResult.getOrNull()?.revision
+        val configurationRevision = owner?.shortcutConfigurationRevision
+        val settings = owner?.snapshot?.settings
+        val device = owner?.shortcutDeviceIdentity
+        val preference = shortcutPreferences.read()
+        val preferenceRevision = shortcutPreferences.revision
+        val fragment = when (entry) {
+            is ShortcutEntry.Home -> {
+                showExtraction(entry.sourceSlot)
+                if (owner != null && expected != null) {
+                    owner.useCurveForPreheat(expected.id, expected.scaleMode, route.wireSlot)
+                        ?.let { PreheatToast.show(this, it) }
+                    if (owner.brewPreparationState != io.openhoyi.session.BrewPreparation.State.IDLE ||
+                        owner.studioStartBlock(expected) != null) return
+                }
+                if (!preference.startsOnTap) return
+                supportFragmentManager.primaryNavigationFragment as? ExtractionFragment ?: return
+            }
+            is ShortcutEntry.Live -> {
+                // Do not re-route via Home/navigation. The displayed choice was revalidated.
+                revokeShortcutStart()
+                if (route.selectCurve && !getSharedPreferences("curves", MODE_PRIVATE).edit()
+                        .putString("selected", route.curveId).commit()) {
+                    Toast.makeText(this, R.string.curve_slot_unavailable, Toast.LENGTH_LONG).show()
+                    return
+                }
+                extractionSlot = route.wireSlot
+                entry.fragment.setPresetSlot(extractionSlot, refresh = true)
+                if (!preference.startsOnTap) return
+                entry.fragment
+            }
+        }
+        if (owner == null || expected == null) {
+            Toast.makeText(this, if (owner == null) R.string.service_unavailable else R.string.extraction_choose_startable, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (entry is ShortcutEntry.Live) {
+            owner.extractionStartBlock(expected)?.let {
+                Toast.makeText(this, it, Toast.LENGTH_LONG).show(); return
+            }
+            owner.studioStartBlock(expected)?.let { message ->
+                if (DirectExtractionStart.offerPreheat(owner.studioStartReason(expected),
+                        owner.currentCorrectedBrewTemperature(), expected.temperatureC)) {
+                    fragment.confirmLiveShortcutPreheat(expected) {
+                        liveShortcutBlock(fragment) == null && service === owner && device != null &&
+                            owner.shortcutDeviceIdentity == device && sourceValid() &&
+                            app.customCurvesResult.getOrNull()?.revision == curveRevision &&
+                            owner.shortcutConfigurationRevision == configurationRevision &&
+                            shortcutPreferences.revision == preferenceRevision &&
+                            shortcutPreferences.read() == preference
+                    }
+                } else Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+                return
+            }
+        }
+        val permit = ShortcutStartPermit(requestedAt, MobileMonotonicClock::elapsedRealtime) {
+            foreground && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                !supportFragmentManager.isStateSaved && extractionVisible &&
+                supportFragmentManager.primaryNavigationFragment === fragment && fragment.shortcutStartVisible &&
+                service === owner && owner.running && owner.shortcutDeviceIdentity == device &&
+                device != null && owner.snapshot.settings == settings &&
+                owner.shortcutConfigurationRevision == configurationRevision &&
+                app.customCurvesResult.getOrNull()?.revision == curveRevision &&
+                preference.startsOnTap && shortcutPreferences.read() == preference &&
+                shortcutPreferences.revision == preferenceRevision &&
+                sourceValid() &&
+                (route.wireSlot != 7 || getSharedPreferences("curves", MODE_PRIVATE).getString("selected", null) == route.curveId) &&
+                library.resolve(route.curveId, owner.snapshot.scaleState == DeviceState.READY, route.wireSlot) == expected &&
+                library.find(route.curveId) == expectedItem && library.validated(expected) &&
+                owner.studioStartBlock(expected) == null
+        }
+        shortcutStart = permit
+        fragment.tryShortcutStart(expected, permit)
+    }
+
+    internal fun useCurve(profileId: String, slot: Int = 7) {
+        showExtraction(slot)
+        val owner = service ?: return
+        val profile = (application as MobileApplication).curves.resolve(profileId,
+            owner.snapshot.scaleState == DeviceState.READY, extractionSlot) ?: return
+        owner.useCurveForPreheat(profile.id, profile.scaleMode, extractionSlot)?.let { PreheatToast.show(this, it) }
+    }
+
+    private fun leaveCurvePreparation() {
+        service?.leaveAutoPreheat()?.let { PreheatToast.show(this, it) }
+    }
+
+    fun showExtraction(slot: Int = 7) {
+        revokeShortcutStart()
+        val wireSlot = routeShortcut(slot) ?: return
+        manualEntryId = null
+        manualEntryUntouched = false
+        if(!extractionVisible)extractionOrigin=destination
+        dismissTransientDialogs()
+        destination = TaskDestination.BREW
+        extractionSlot = wireSlot
+        extractionVisible = true
+        showCurrent()
+    }
+
+    private fun showCurrent() {
+        (application as MobileApplication).releaseUpdates.interruptInstallLease()
+        if (supportFragmentManager.isStateSaved) { pendingShow = true; return }
+        pendingShow = false
+        val chosen = if (extractionVisible) "extraction" else tag(destination)
+        val transaction = supportFragmentManager.beginTransaction()
+        val selected = supportFragmentManager.findFragmentByTag(chosen)
+            ?: (if (extractionVisible) ExtractionFragment().apply {
+                arguments = Bundle().apply { putInt(PresetSlots.EXTRA_SLOT, extractionSlot) }
+            } else create(destination)).also { transaction.add(pageId, it, chosen) }
+        if (extractionVisible) (selected as? ExtractionFragment)?.let {
+            it.setPresetSlot(extractionSlot)
+        }
+        supportFragmentManager.fragments.forEach { fragment ->
+            if (fragment.tag == chosen) {
+                transaction.show(fragment).setMaxLifecycle(fragment, Lifecycle.State.RESUMED)
+            } else {
+                transaction.hide(fragment).setMaxLifecycle(fragment, Lifecycle.State.STARTED)
+            }
+        }
+        transaction.setPrimaryNavigationFragment(selected)
+        transaction.commitNow()
+        frame.navigation.refreshSelection()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        revokeShortcutStart()
+        outState.putString("extractionOrigin",extractionOrigin?.name)
+        outState.putString("settingsOrigin",settingsOrigin?.name)
+        outState.putBoolean("settingsScaleReturn", scaleSettingsReturn)
+        outState.putString(AiCurveLibraryRoute.EXTRA_CARD, pendingAiCurveReference)
+        outState.putBoolean(AiCurveLibraryRoute.EXTRA_RETURN_TO_CHAT, aiCurveReturnToChat)
+        outState.putString(STATE_DESTINATION, destination.name)
+        outState.putInt(STATE_PAGE_ID, pageId)
+        outState.putBoolean(STATE_EXTRACTION, extractionVisible)
+        outState.putInt(STATE_EXTRACTION_SLOT, extractionSlot)
+        outState.putString("manualExtractionEntry", manualEntryId)
+        outState.putBoolean("manualExtractionUntouched", manualEntryUntouched)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        if (pendingShow) showCurrent()
+        manualGate.observe(onManualGateChanged)
+        scheduleManualExtraction()
+        // ComponentActivity marks its lifecycle RESUMED after this callback returns.
+        // Retry on the next main-loop turn; consume rechecks pause/state-save and reads
+        // the latest pending request rather than capturing an obsolete intent.
+        window.decorView.post { consumeAiCurveLibraryRoute() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // Ordinary navigation must also unwind the chat relationship, not merely hide its flag.
+        if (aiCurveReturnToChat && !(intent.hasExtra(AiCurveLibraryRoute.EXTRA_CARD) &&
+                intent.getBooleanExtra(AiCurveLibraryRoute.EXTRA_RETURN_TO_CHAT, false))) {
+            aiCurveReturnToChat = false
+            setResult(RESULT_OK, Intent().putExtra(AiCurveLibraryRoute.EXTRA_EXIT_INTENT, Intent(intent)))
+            finish()
+            return
+        }
+        // A newer navigation intent supersedes any deferred AI browse request.
+        pendingAiCurveReference = null
+        aiCurveReturnToChat = false
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_OPEN_EXTRACTION, false)) showExtraction(intent.getIntExtra(PresetSlots.EXTRA_SLOT, 7))
+        else if(!intent.hasExtra("settingsSection")) intent.getStringExtra(EXTRA_INITIAL_DESTINATION)?.let { name ->
+            runCatching { TaskDestination.valueOf(name) }.getOrNull()?.let(::select)
+        }
+        routeAiCurveLibrary(intent)
+        routeHistorySource(intent)
+        intent.getStringExtra("settingsSection")?.let(::openSettingsSection)
+    }
+
+    private fun routeAiCurveLibrary(intent: Intent) {
+        if (!intent.hasExtra(AiCurveLibraryRoute.EXTRA_CARD)) return
+        // A dedicated browse Activity sits above the original live chat. Never clear/relaunch it.
+        aiCurveReturnToChat = !isTaskRoot && intent.getBooleanExtra(AiCurveLibraryRoute.EXTRA_RETURN_TO_CHAT, false)
+        intent.removeExtra(AiCurveLibraryRoute.EXTRA_RETURN_TO_CHAT)
+        val encoded = intent.getStringExtra(AiCurveLibraryRoute.EXTRA_CARD)
+        intent.removeExtra(AiCurveLibraryRoute.EXTRA_CARD)
+        pendingAiCurveReference = encoded?.takeIf { it.toByteArray(Charsets.UTF_8).size <= AiCurveCard.MAX_ENCODED_BYTES } ?: ""
+        consumeAiCurveLibraryRoute()
+    }
+
+    private fun consumeAiCurveLibraryRoute() {
+        val encoded = pendingAiCurveReference ?: return
+        // onCreate's commitNow can attach a Fragment before onCreateView has run.
+        // Keep the evidence pending until onPostResume, including cold launches/recreation.
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || supportFragmentManager.isStateSaved) return
+        val library = (application as MobileApplication).curves
+        val item = AiCurveLibraryRoute.receive(encoded, library::find)
+        if (item == null) {
+            pendingAiCurveReference = null
+            AppDialog.show(android.app.AlertDialog.Builder(this).setMessage(if (resources.configuration.locales[0].language == "zh")
+                "来源曲线不存在或已变化，请返回聊天重新获取。" else "The source curve is missing or changed. Return to chat and request it again.")
+                .setPositiveButton(android.R.string.ok, null).create())
+            return
+        }
+        select(TaskDestination.CURVES)
+        if (pendingShow || supportFragmentManager.isStateSaved) return
+        val fragment = supportFragmentManager.findFragmentByTag(tag(TaskDestination.CURVES)) as? CurveFragment ?: return
+        if (fragment.view == null || !fragment.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        pendingAiCurveReference = null
+        fragment.openAiCurveReference(AiCurveCard.recommendation(item))
+    }
+
+    private fun routeHistorySource(intent: Intent) {
+        val journal = when (intent.getStringExtra(HistoryActivity.EXTRA_HISTORY_SOURCE)) {
+            HistoryActivity.SOURCE_JOURNAL -> true
+            HistoryActivity.SOURCE_LOCAL -> false
+            else -> return
+        }
+        (supportFragmentManager.findFragmentByTag(tag(TaskDestination.HISTORY)) as? HistoryFragment)?.showSource(journal)
+    }
+
+    internal fun returnToAiCurveChat(): Boolean {
+        if (!aiCurveReturnToChat || extractionVisible || destination != TaskDestination.CURVES) return false
+        aiCurveReturnToChat = false
+        finish()
+        return true
+    }
+
+    private fun navigateBack() {
+        revokeShortcutStart()
+        if (returnToAiCurveChat()) return
+        val current = supportFragmentManager.primaryNavigationFragment
+        val consumed = when (current) {
+            is CurveFragment -> current.consumeBack()
+            is HistoryFragment -> current.consumeBack()
+            is BeanInventoryFragment -> current.consumeBack()
+            else -> false
+        }
+        if (consumed) return
+        if (!extractionVisible && scaleSettingsReturn && destination == TaskDestination.SCALE) { select(TaskDestination.SETTINGS); return }
+        if (extractionVisible) {
+            if (manualEntryId != null) restoreManualEntryOrigin()
+            else { leaveCurvePreparation(); extractionVisible = false; destination=extractionOrigin ?: TaskDestination.BREW; extractionOrigin=null; showCurrent() }
+        }
+        else if(destination==TaskDestination.SETTINGS && settingsOrigin!=null) select(requireNotNull(settingsOrigin))
+        else if (destination != TaskDestination.BREW) select(TaskDestination.BREW)
+        else finish()
+    }
+
+    companion object {
+        const val EXTRA_INITIAL_DESTINATION = "io.openhoyi.mobile.initial_destination"
+        const val EXTRA_OPEN_EXTRACTION = "io.openhoyi.mobile.open_extraction"
+        private const val STATE_DESTINATION = "task.destination"
+        private const val STATE_PAGE_ID = "task.page_id"
+        private const val STATE_EXTRACTION = "task.extraction"
+        private const val STATE_EXTRACTION_SLOT = "task.extraction_slot"
+    }
+}

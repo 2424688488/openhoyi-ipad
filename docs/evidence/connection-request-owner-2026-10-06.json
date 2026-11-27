@@ -1,0 +1,53 @@
+{
+  "change": "Validated connect gets request serial; terminal cleanup callbacks can supersede it with a newer connect/disconnect/failure before open",
+  "local": {
+    "newTests": 8,
+    "originalFailedTests": 6,
+    "finalTests": "8 passed",
+    "sessionNamedScenarios": 92,
+    "independentReview": "no blocking findings",
+    "fullBuild": "success in 50s",
+    "fullBuildTasks": 219,
+    "diffCheck": "success"
+  },
+  "covered": [
+    "Both roles latest state-observer connect wins over outer connect",
+    "Explicit observer disconnect cancels outer connect without new generation",
+    "Driver.close latest connect wins",
+    "Old tare Unknown observer latest connect/disconnect wins",
+    "Invalid nested credentials do not supersede validated outer request",
+    "BOOKOO same-address no-op preserved",
+    "Coffee same-address reauthentication keeps new exact auth bytes"
+  ],
+  "boundaries": [
+    "Host synchronous request order, not hardware packet order",
+    "No protocol bytes or timeout thresholds changed",
+    "No automatic retry added",
+    "No real BLE or physical safety validation"
+  ],
+  "cloudPending": {},
+  "sourceCommit": "35cdb98b86173b1085decb285697adb8f99db8bd",
+  "cloudSourceScope": "494e7bc descendant includes 35cdb98; DeviceSession and ConnectionRequestOwnerTest unchanged (actual diff empty); no separate 35cdb98 dispatch",
+  "cloudVerified": {
+    "native": {
+      "run": 37414072909,
+      "result": "success",
+      "actualLogRead": true,
+      "source": "494e7bc"
+    },
+    "mockUpgrade": {
+      "run": 37414072915,
+      "result": "success",
+      "actualArtifactRead": true,
+      "source": "494e7bc",
+      "scope": "same-source/schema Mock 1->2 on qemu"
+    },
+    "mockLifecycle": {
+      "run": 37414072883,
+      "result": "success",
+      "actualArtifactRead": true,
+      "source": "494e7bc",
+      "scope": "16 language markers, 5 audio markers, both 80-page layout/detail/selector matrices; detached fake Service fixtures"
+    }
+  }
+}

@@ -1,0 +1,64 @@
+{
+  "change": "Real Service automatic readback confirmation retains durable gate when clear storage fails (false or exception)",
+  "local": {
+    "testApkAndDualLint": "BUILD SUCCESSFUL in 14s",
+    "tasks": 125,
+    "productionChanges": "none",
+    "independentReview": "no blocking findings after independent cleanup and preserved-error fix",
+    "scriptSyntax": "passed",
+    "diffCheck": "passed"
+  },
+  "expectedRuntime": {
+    "fixtures": 8,
+    "storageModes": 2,
+    "fakeDispatches": 10,
+    "failedClears": 8,
+    "blockedEntries": 96,
+    "retainedReloads": 8,
+    "recoveredClears": 8
+  },
+  "covered": [
+    "Real registration still commits isolated preferences before transport",
+    "Matching decoded readback confirms tracker but failed clear preserves memory and disk intent",
+    "Old watchdog and duplicate transport callback cannot erase the record",
+    "Six controls blocked on original and real storage reload",
+    "Restored storage plus new notification retries local clear without new command or registration",
+    "Drained TraceStore contains exact one clear-failure kind/message per fixture",
+    "Cup confirmation-after-failure display ordering preserved",
+    "Each cleanup runs independently; original failure retained with distinct suppressed cleanup errors"
+  ],
+  "boundaries": [
+    "Injected synchronous storage failure, not physical disk/process-crash atomicity",
+    "Detached Service and fake GATT, not registered lifecycle/real BLE/hardware",
+    "Normal successful four fixtures remain separately verified on source75ddf55"
+  ],
+  "sourceCommit": "5b4d8a7164c86892d7a2b34da5f89db5a8401d2f",
+  "cloudVerified": {
+    "native": {
+      "run": 37544844455,
+      "actualLogRead": true,
+      "protocolChecks": 39823,
+      "capturedNotifications": 32856,
+      "releaseCases": 12
+    },
+    "mockUpgrade": {
+      "run": 37544844372,
+      "actualSeedVerifyResultRead": true,
+      "scope": "Same source/schema Mock 1->2 on qemu, not Alpha or historical migration",
+      "mockInstallationVerified": true,
+      "mockDataPreservationVerified": true
+    },
+    "mockLifecycleViaDescendant": {
+      "sourceCommit": "281c4f62803a30f6adad5bfebc2582e9bbc4715b",
+      "run": 37545210311,
+      "actualArtifactRead": true,
+      "fixtures": 8,
+      "storageModes": 2,
+      "failedClears": 8,
+      "blockedEntries": 96,
+      "retainedReloads": 8,
+      "recoveredClears": 8,
+      "scope": "Fault fixtures unchanged from5b4 to281; old cup feedback order, not911 failureLast"
+    }
+  }
+}

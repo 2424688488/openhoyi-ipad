@@ -1,0 +1,30 @@
+{
+  "sourceCommit": "d98e1f0474084c6ac54d378e26b2faa09160390f",
+  "scope": "host sample serial ordering across timeout/disconnect; no BLE replay identification",
+  "red": {
+    "tests": 6,
+    "failures": 4
+  },
+  "green": {
+    "tests": 6,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "fullLocalBuild": "success",
+    "tasks": 180
+  },
+  "independentReview": "no blocking findings; no independent Gradle execution",
+  "nativeCi": {
+    "run": 37186281329,
+    "lastObservedStatus": "completed",
+    "verifiedSuccess": true,
+    "conclusion": "success",
+    "log": "/private/tmp/hoyi-cup-boundary-native-37186281329.log",
+    "protocolChecks": 39823,
+    "capturedNotifications": 32856,
+    "sessionChecks": 92,
+    "resourceStringsPerVariant": 7113,
+    "releaseConfigurationCases": 12
+  },
+  "hardwareTested": false
+}

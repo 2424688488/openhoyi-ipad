@@ -1,0 +1,75 @@
+{
+  "sourceCommit": "2ae9a373426c8a837b6aad76feed858dccca3d0f",
+  "scope": "Existing transaction activity rules shared between UI availability and actual clear evidence; no protocol or timeout change",
+  "local": {
+    "namedTests": 3,
+    "initialExpectedFailures": 2,
+    "typedStates": 36,
+    "availabilityFlagCombinations": 144,
+    "emptyUnknownCombinations": 8,
+    "fullBuildTasks": 219,
+    "finalAndroidTasks": 170,
+    "status": "success",
+    "independentReview": "no blocking findings",
+    "shellAndDiff": "success"
+  },
+  "productTestSource": {
+    "existingFixtures": 18,
+    "existingEntries": 108,
+    "existingAcknowledgements": 18,
+    "newAvailabilityChecks": 18,
+    "lazyShotPreferenceReadChecks": 18,
+    "runtimeVerified": true
+  },
+  "cloudPending": {},
+  "boundaries": [
+    "Availability is advisory; identity/READY/serial/freshness eligibility remains separate",
+    "Synthetic Android availability/record reads verified; not real BLE or registered Service lifecycle",
+    "No physical device or BLE control",
+    "Not complete shared Service request coordination"
+  ],
+  "cloudVerified": {
+    "mockUpgrade": {
+      "run": 37379839761,
+      "status": "success",
+      "artifactsRead": true,
+      "scope": "Same current source/schema Mock 1->2"
+    },
+    "native": {
+      "run": 37379839800,
+      "status": "success",
+      "logsRead": true,
+      "protocolChecks": 39823,
+      "capturedNotifications": 32856,
+      "sessionNamedChecks": 92,
+      "variantStrings": 7113,
+      "literalRoundTrips": 6,
+      "releaseConfigCases": 12
+    },
+    "mockLifecycle": {
+      "run": 37379839704,
+      "status": "success",
+      "artifactsRead": true,
+      "fixtures": 18,
+      "entries": 108,
+      "acknowledgementAttempts": 18,
+      "availabilityChecks": 18,
+      "lazyShotRead": true,
+      "busyAcknowledgements": 12,
+      "busyEntries": 69,
+      "audioMarkers": 5,
+      "languageMarkers": 8,
+      "pageProfiles": {
+        "compact": 80,
+        "wideFont": 80
+      }
+    }
+  },
+  "cloudStatusOnly": {
+    "mockUi": {
+      "run": 37379839686,
+      "status": "success",
+      "visualArtifactsReviewed": false
+    }
+  }
+}

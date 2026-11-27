@@ -1,0 +1,1275 @@
+package io.openhoyi.mobile
+
+import android.app.AlertDialog
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.view.View
+import android.view.MotionEvent
+import android.graphics.RectF
+import android.widget.SeekBar
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import java.util.Locale
+import kotlin.math.ceil
+
+/** A display-only, shared-time plot. Each metric retains its own physical range. */
+internal class ExtractionOverlayView(context: Context, private val visual: ExtractionHistoryVisualStyle? = null,
+    private val embeddedHistory: Boolean = false, private val standalonePlotMinimumDp: Float? = null,
+    private val allowSampleInspection: Boolean = true) : LinearLayout(context) {
+    private val productRenderer = visual?.let { ProductHistoryChartRenderer(context, it, liveMode = !embeddedHistory, standaloneAxes = standalonePlotMinimumDp != null) }
+    internal val standalonePlotMinimumHeightPx get() = standaloneMinimumPlotHeight(measuredWidth.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels)
+    internal fun standaloneMinimumPlotHeight(width: Int) = standalonePlotMinimumDp?.let {
+        configureStandaloneLegendBand(width)
+        requireNotNull(productRenderer).minimumHeightForPlot(it) + kotlin.math.ceil(requireNotNull(productRenderer).standaloneTitleExtra(
+            width, data) + requireNotNull(productRenderer).standaloneLegendExtra()).toInt()
+    }
+    internal val standaloneHeaderMinimumHeightPx: Int? get() = standalonePlotMinimumDp?.let {
+        // Real whole controls and individual original text lines must remain revealable in the native scroll.
+        fun lineHeight(view: View): Int = when(view) {
+            is TextView -> view.layout?.let { layout -> (0 until layout.lineCount).maxOfOrNull {
+                layout.getLineBottom(it)-layout.getLineTop(it) } } ?: 0
+            is ViewGroup -> (0 until view.childCount).maxOfOrNull { lineHeight(view.getChildAt(it)) } ?: 0
+            else -> 0
+        }
+        maxOf(ceil(dp(48f)).toInt(), buttons.values.maxOfOrNull { it.measuredHeight } ?: 0, lineHeight(headerContent))
+    }
+    internal val plotRendererMode get() = productRenderer?.plotRendererMode
+    internal val visualEvidence get() = productRenderer?.evidence ?: org.json.JSONArray()
+    var points: List<ShotPoint> = emptyList()
+        set(value) {
+            if (field == value) return
+            val old = field
+            val oldReveal = revealThroughMs ?: old.lastOrNull()?.elapsedMs
+            val now = android.os.SystemClock.elapsedRealtime()
+            val updateGap = lastPointUpdateAt?.let { now - it } ?: 250L
+            if (value != old) lastPointUpdateAt = now
+            lastUpdateGapMs = updateGap
+            if (pendingTraceReset) {
+                // The Activity sets a new cup identity before replacing its points; once the new
+                // observations arrive the fresh 0-10 s window is applied. An attached idle preview
+                // may animate into it, probes/other contexts snap.
+                pendingTraceReset = false
+                snapAxisOnNextBuild = true
+            }
+            // Keep a running axis animation; the rebuild only retargets it when needed.
+            stopRevealTransition()
+            field = value; rebuildProjection()
+            if (liveChart && old.isNotEmpty() && value.size > old.size && value.take(old.size) == old &&
+                value.last().elapsedMs-old.last().elapsedMs <= 1500 &&
+                value.drop(old.size).all { it.brewing == old.last().brewing && it.statusBits == old.last().statusBits } &&
+                ChartMetric.PRESSURE !in unavailableLiveMetrics)
+                startRenderTransition(if (oldReveal != null) minOf(oldReveal, value.last().elapsedMs)
+                    else old.last().elapsedMs, updateGap)
+        }
+    var reference: List<ShotPoint> = emptyList()
+        set(value) {
+            if (field == value) return
+            stopRenderTransition()
+            // A curve selection change is a new static preview context, not a progress step.
+            snapAxisOnNextBuild = true
+            field = value
+            rebuildProjection()
+        }
+    var traceIdentity: String? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            stopRenderTransition()
+            inspectionDialog?.dismiss()
+            inspectedTime = null
+            previousRanges = emptyMap()
+            lastPointUpdateAt = null
+            // The Activity sets identity before replacing points; do not animate or retain the
+            // old cup range, and defer the fresh 0-10 s window to the points replacement.
+            pendingTraceReset = true
+            snapAxisOnNextBuild = true
+            lastYExpansionAt = 0L
+            previousSteps = emptyMap()
+            yExpansionStarted = false
+            rebuildProjection()
+            previousRanges = emptyMap()
+            lastPointUpdateAt = null
+        }
+    var referenceLabel: String? = null
+        set(value) { if (field != value) { field = value; updateDescription() } }
+    var compactRunningExplanation = false
+        set(value) { if (field != value) { field = value; updateDescription() } }
+    private var fullExplanation = ""
+    fun overviewExplanation(): String {
+        if (liveCompactChrome) return listOfNotNull(
+            data.observedThroughMs?.let { context.getString(R.string.task_chart_summary_observed,seconds(it)) } ?: context.getString(R.string.live_chart_no_data),
+            referenceLabel?.takeIf { reference.isNotEmpty() },
+            context.getString(R.string.legacy_detail_missing_heading).takeIf { hasGaps() },
+            context.getString(R.string.live_pressure_pause_explanation).takeIf { data.pauseBaselineMs.isNotEmpty() },
+        ).joinToString("\n")
+        return listOf(fullExplanation, explanation.text.toString(),
+        context.getString(R.string.task_chart_independent, metricName(focusMetric), focusMetric.unit),
+        context.getString(R.string.live_pressure_pause_explanation).takeIf { data.pauseBaselineMs.isNotEmpty() }.orEmpty())
+        .filter { it.isNotBlank() }.distinct().let { blocks ->
+            blocks.filter { block -> blocks.none { other -> other.length > block.length && block in other } }
+        }.joinToString("\n")
+    }
+
+    private var inspectedTime: Long? = null
+    private var inspectionDialog: AlertDialog? = null
+    private val axisPreferences = context.getSharedPreferences(FixedChartAxes.PREFERENCES, Context.MODE_PRIVATE)
+    private var fixedAxes = axisPreferences.getBoolean(FixedChartAxes.KEY, FixedChartAxes.DEFAULT)
+    private val axisPreferenceListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null || key == FixedChartAxes.KEY) refreshAxisPreference()
+    }
+    private fun refreshAxisPreference() {
+        val next = axisPreferences.getBoolean(FixedChartAxes.KEY, FixedChartAxes.DEFAULT)
+        if (next == fixedAxes) return
+        fixedAxes = next
+        if (!liveChart) return
+        stopRenderTransition()
+        previousRanges = emptyMap()
+        previousSteps = emptyMap()
+        yExpansionStarted = false
+        lastYExpansionAt = 0L
+        snapAxisOnNextBuild = true
+        rebuildProjection()
+    }
+    private var previousRanges: Map<ChartMetric, ChartRange> = emptyMap()
+    private var data = FourMetricChartProjection.build(emptyList(), emptyList())
+    private var selected: ChartMetric? = null
+    private val seriesPreferences = context.getSharedPreferences("chart_series", Context.MODE_PRIVATE)
+    var visibleMetrics: Set<ChartMetric> = ChartSeriesSelection.decode(seriesPreferences.getStringSet("visible", null))
+        private set
+    fun toggleMetric(metric: ChartMetric): Boolean {
+        val next = ChartSeriesSelection.toggle(visibleMetrics, metric)
+        if (next == visibleMetrics) return false
+        visibleMetrics = next
+        seriesPreferences.edit().putStringSet("visible", next.map { it.name }.toSet()).apply()
+        if (selected !in next) selected = null
+        updateSelection()
+        requestLayout() // The live name/unit pairs may occupy a different number of bands.
+        plot.invalidate()
+        updateDescription()
+        return true
+    }
+    fun metricReadout(metric: ChartMetric): String {
+        val latest = data.series.firstOrNull { it.metric == metric }?.current?.lastOrNull()?.lastOrNull()
+            ?.takeIf { it.elapsedMs == data.observedThroughMs && metric !in unavailableLiveMetrics &&
+                !(metric == ChartMetric.PRESSURE && it.elapsedMs in data.pauseBaselineMs) }
+        return "${latest?.let { (if (it.estimated) "≈ " else "") + format(it.value) } ?: "—"} ${displayUnit(metric)}"
+    }
+    private fun displayedData(source: FourMetricChartData): FourMetricChartData =
+        if (liveChart) source.copy(series = source.series.filter { it.metric in visibleMetrics }) else source
+    private val focusMetric get() = selected?.takeIf { !liveChart || it in visibleMetrics } ?: (if (liveChart) selectableLiveMetrics.firstOrNull { it in visibleMetrics } else null) ?: ChartMetric.PRESSURE
+    private val buttons = linkedMapOf<ChartMetric, Button>()
+    private val focusIndicators=linkedMapOf<ChartMetric,Drawable>()
+    private val liveTiles = linkedMapOf<ChartMetric, android.widget.FrameLayout>()
+    private val liveValues = linkedMapOf<ChartMetric, Pair<TextView, TextView>>()
+    private val liveRanges = linkedMapOf<ChartMetric, TextView>()
+    private val liveChart get() = visual != null && !embeddedHistory
+    private var renderTimeStart = 0L
+    private var renderTimeEnd = 10_000L
+    private var revealThroughMs: Long? = null
+    private var lastPointUpdateAt: Long? = null
+    private var renderAnimator: android.animation.ValueAnimator? = null
+    /** Currently rendered axis state; [data] holds the same values while an animation runs. */
+    private var renderedRanges: Map<ChartMetric, ChartRange> = emptyMap()
+    private var renderedSteps: Map<ChartMetric, Float> = emptyMap()
+    private var axisAnimator: android.animation.ValueAnimator? = null
+    private var pendingTraceReset = false
+    private var snapAxisOnNextBuild = false
+    private var lastUpdateGapMs = 250L
+    /** Realtime Y axes may batch at most one expansion per interval; clipping ignores it. */
+    private var lastYExpansionAt = 0L
+    private val yExpansionIntervalMs = 3_000L
+    private var previousSteps: Map<ChartMetric, Float> = emptyMap()
+    /** False until this cup's first Y expansion, which synchronises all recipe-targeted axes. */
+    private var yExpansionStarted = false
+    private fun stopRevealTransition() {
+        val oldRender = renderAnimator
+        renderAnimator = null
+        oldRender?.cancel()
+        revealThroughMs = null
+    }
+    private fun stopRenderTransition() {
+        stopRevealTransition()
+        // Cancelling the axis animation must not snap it to its target: keep the last interpolated
+        // state so the next target redraws from what is actually on screen.
+        cancelAxisAnimation()
+        renderTimeStart = data.timeStartMs
+        renderTimeEnd = data.timeEndMs
+    }
+    /** Curve reveal only; the realtime axis has its own animation (see rebuildProjection). */
+    private fun startRenderTransition(oldObserved: Long, updateGap: Long) {
+        val target = data.observedThroughMs ?: return
+        revealThroughMs = oldObserved
+        renderAnimator = android.animation.ValueAnimator.ofFloat(0f,1f).apply {
+            duration = LiveChartGeometry.revealDuration(updateGap)
+            interpolator = android.view.animation.LinearInterpolator()
+            addUpdateListener { animation ->
+                val fraction = animation.animatedValue as Float
+                revealThroughMs = oldObserved + ((target-oldObserved)*fraction).toLong()
+                plot.postInvalidateOnAnimation()
+            }
+            addListener(object: android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (renderAnimator === animation) { renderAnimator = null; revealThroughMs = null; plot.invalidate() }
+                }
+            })
+            start()
+        }
+    }
+    private var axisTargetState: LiveAxisAnimation.AxisState? = null
+    /** Newest projected cup while an axis animation runs, so every frame draws current samples. */
+    private var axisLatestTarget: FourMetricChartData? = null
+    private fun renderedAxisState() = if (renderedRanges.isEmpty()) LiveAxisAnimation.state(data)
+        else LiveAxisAnimation.AxisState(renderedRanges, renderedSteps, renderTimeEnd, renderTimeStart)
+
+    /** Stops a running axis animation while preserving the currently rendered interpolated axis. */
+    private fun cancelAxisAnimation() {
+        val old = axisAnimator
+        axisAnimator = null
+        axisTargetState = null
+        old?.cancel()
+    }
+
+    private fun snapAxis(target: FourMetricChartData) {
+        cancelAxisAnimation()
+        axisLatestTarget = target
+        data = target
+        renderTimeStart = target.timeStartMs
+        renderTimeEnd = target.timeEndMs
+        renderedRanges = target.series.associate { it.metric to it.range }
+        renderedSteps = target.series.associate { it.metric to it.step }
+        if (liveChart) buttons.forEach { (metric, button) -> updateLegendText(metric, button) }
+        plot.invalidate()
+    }
+
+    private fun animationState(state: LiveAxisAnimation.AxisState) =
+        ChartSeriesSelection.animationState(state, visibleMetrics)
+
+    private fun animateAxis(target: FourMetricChartData) {
+        val to = animationState(LiveAxisAnimation.state(target))
+        // A later observation usually repeats the same axis target; let the running animation
+        // finish instead of cancelling and restarting on every frame of data.
+        if (axisAnimator != null && LiveAxisAnimation.sameTarget(axisTargetState?.let(::animationState), to)) {
+            axisLatestTarget = target
+            data = LiveAxisAnimation.apply(target, renderedAxisState())
+            plot.invalidate()
+            return
+        }
+        val from = animationState(renderedAxisState())
+        if (axisAnimator != null) cancelAxisAnimation()
+        if (LiveAxisAnimation.sameTarget(from, to)) { snapAxis(target); return }
+        val plan = LiveAxisAnimation.transition(from, to, lastUpdateGapMs)
+        if (plan.kind == LiveAxisAnimation.TransitionKind.NONE) { snapAxis(target); return }
+        startAxisAnimation(from, to, target, plan)
+    }
+
+    private fun startAxisAnimation(from: LiveAxisAnimation.AxisState,
+        to: LiveAxisAnimation.AxisState, target: FourMetricChartData,
+        plan: LiveAxisAnimation.Transition) {
+        cancelAxisAnimation()
+        axisTargetState = to
+        axisLatestTarget = target
+        data = LiveAxisAnimation.apply(target, from)
+        val animator = android.animation.ValueAnimator.ofFloat(0f,1f).apply {
+            duration = plan.durationMs
+            interpolator = if (plan.kind == LiveAxisAnimation.TransitionKind.SCROLL)
+                android.view.animation.LinearInterpolator()
+            else android.view.animation.DecelerateInterpolator()
+            addUpdateListener { animation ->
+                val state = LiveAxisAnimation.interpolate(from, to, animation.animatedValue as Float)
+                renderedRanges = state.ranges
+                renderedSteps = state.steps
+                renderTimeStart = state.timeStartMs
+                renderTimeEnd = state.timeEndMs
+                // Draw the newest observed samples with the interpolated axis, not the snapshot
+                // captured when this transition started.
+                data = LiveAxisAnimation.apply(axisLatestTarget ?: target, state)
+                plot.postInvalidateOnAnimation()
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    // Keep the last interpolated frame; the caller decides the next target.
+                    if (axisAnimator === animation) { axisAnimator = null; axisTargetState = null }
+                }
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (axisAnimator === animation) {
+                        axisAnimator = null
+                        axisTargetState = null
+                        snapAxis(axisLatestTarget ?: target)
+                    }
+                }
+            })
+        }
+        axisAnimator = animator
+        animator.start()
+    }
+    /** Recipe target ranges: the realtime Y axes prefer landing on these on their first expansion. */
+    var expectedRanges: Map<ChartMetric, ChartRange> = emptyMap()
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!liveChart) return
+            lastYExpansionAt = 0L
+            // A late recipe resolution (profile still loading / selection changed) must still get
+            // the cup's first synchronised expansion.
+            yExpansionStarted = false
+            rebuildProjection()
+        }
+    var unavailableLiveMetrics: Set<ChartMetric> = emptySet()
+        set(value) {
+            if (field == value) return
+            field = value
+            if (liveChart) {
+                stopRevealTransition(); plot.invalidate()
+                buttons.forEach { (metric, button) -> updateLegendText(metric, button) }
+                updateDescription()
+            }
+        }
+    private val legend = LegendLayout(context)
+    private var compactMode = false
+    private val compactNotice = TextView(context).apply {
+        tag = "chart-compact-notice"
+        textSize = 14f
+        text = context.getString(R.string.task_chart_compact_notice)
+        setTextColor(context.getColor(R.color.chart_label))
+        setPadding(dp(6f).toInt(), dp(4f).toInt(), dp(6f).toInt(), dp(4f).toInt())
+        visibility = GONE
+    }
+    private val explanation = TextView(context).apply {
+        textSize = TaskVisualTokens.SUPPORTING_SP.toFloat()
+        setTextColor(context.getColor(R.color.chart_label))
+        setPadding(dp(TaskVisualTokens.RELATED_GAP_DP.toFloat()).toInt(), 0,
+            dp(TaskVisualTokens.RELATED_GAP_DP.toFloat()).toInt(), dp(TaskVisualTokens.RELATED_GAP_DP.toFloat()).toInt())
+    }
+    /** Only embedded History owns this same live TextView outside the plot header; no copied projection. */
+    internal val embeddedExplanationView: TextView?
+        get() = explanation.takeIf { visual != null && embeddedHistory }
+    private val referenceCaption = TextView(context).apply {
+        tag = "chart-reference-caption"
+        textSize = TaskVisualTokens.SUPPORTING_SP.toFloat()
+        setTextColor(context.getColor(R.color.chart_label))
+        setPadding(dp(TaskVisualTokens.RELATED_GAP_DP.toFloat()).toInt(), 0,
+            dp(TaskVisualTokens.RELATED_GAP_DP.toFloat()).toInt(), dp(TaskVisualTokens.RELATED_GAP_DP.toFloat()).toInt())
+        visibility = GONE
+    }
+    private val fixedAxisNotice = TextView(context).apply {
+        tag = "product/extraction/fixed-axis-notice"
+        textSize = TaskVisualTokens.SUPPORTING_SP.toFloat()
+        setTextColor(context.getColor(R.color.chart_label))
+        setPadding(dp(6f).toInt(), 0, dp(6f).toInt(), dp(4f).toInt())
+        visibility = GONE
+    }
+    private val headerContent = LinearLayout(context).apply {
+        orientation = VERTICAL
+        addView(compactNotice, LayoutParams(-1, -2))
+        addView(legend, LayoutParams(-1, -2))
+        if (visual == null || !embeddedHistory) addView(explanation, LayoutParams(-1, -2))
+        addView(referenceCaption, LayoutParams(-1, -2))
+    }
+    private val header = ScrollView(context).apply {
+        if (visual != null && !embeddedHistory) tag = "product/extraction/chart-header"
+        isFillViewport = false
+        addView(headerContent, ViewGroup.LayoutParams(-1, -2))
+    }
+    private val plot = MetricPlot(context).apply { tag = "chart-plot" }
+    private val compactTop = android.widget.FrameLayout(context)
+    private var gauge: LivePressureGauge? = null
+    var liveHeaderHeightPx: Int = dp(48f).toInt()
+        set(value) {
+            val next = value.coerceAtLeast(dp(48f).toInt())
+            if (field != next) { field = next; requestLayout() }
+        }
+    var liveCompactChrome: Boolean = false
+        set(value) {
+            if (field == value || !liveChart) return
+            field = value
+            configureLiveChrome()
+            requestLayout()
+        }
+    /** Presentation budget only: query unchanged renderer gutters, never alter an axis or range. */
+    fun liveHeightForPlotAspect(width:Int,ratio:Float):Int {
+        val probeHeight=dp(1000f).toInt()
+        val box=productRenderer?.bounds(width,probeHeight,displayedData(data),focusMetric,false) ?: return dp(320f).toInt()
+        return kotlin.math.ceil(liveHeaderHeightPx+fixedAxisNoticeHeight(width)+probeHeight-box.height()+box.width()*ratio).toInt().coerceAtLeast(dp(260f).toInt())
+    }
+    internal fun fixedAxisNoticeHeight(width: Int = measuredWidth): Int {
+        if (fixedAxisNotice.visibility != VISIBLE) return 0
+        fixedAxisNotice.measure(MeasureSpec.makeMeasureSpec(width.coerceAtLeast(dp(96f).toInt()), MeasureSpec.AT_MOST),
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        return fixedAxisNotice.measuredHeight
+    }
+    fun minimumLiveHeight(width: Int): Int = liveHeaderHeightPx + fixedAxisNoticeHeight(width) + (productRenderer?.let {
+        it.minimumHeightForPlot(160f) + ceil(it.liveCaptionExtra(width, displayedData(data), focusMetric)).toInt()
+    } ?: dp(220f).toInt())
+    /** Reparents the same interactive metric controls, preserving telemetry and accessibility. */
+    fun attachLiveReadouts(parent: LinearLayout) {
+        check(liveCompactChrome)
+        (legend.parent as? ViewGroup)?.removeView(legend)
+        parent.addView(legend, if(parent.orientation==VERTICAL) LinearLayout.LayoutParams(-1,-2) else LinearLayout.LayoutParams(0,-2,1f))
+    }
+
+    private fun configureLiveChrome() {
+        if (!liveCompactChrome) return
+        removeView(header)
+        addView(compactTop,0,LayoutParams(-1,liveHeaderHeightPx))
+        liveTiles.forEach { (metric,tile) ->
+            tile.background = null
+            val body = tile.getChildAt(0) as LinearLayout
+            body.orientation = HORIZONTAL; body.gravity = android.view.Gravity.CENTER_VERTICAL
+            body.setPadding(dp(2f).toInt(),0,dp(2f).toInt(),0)
+            body.layoutParams = android.widget.FrameLayout.LayoutParams(-1,-2,android.view.Gravity.CENTER_VERTICAL)
+            val name = body.getChildAt(0) as TextView
+            // Vertical LinearLayout gave this label MATCH_PARENT width; it must not consume a horizontal row.
+            name.layoutParams = LayoutParams(-2,-2)
+            name.compoundDrawablePadding = dp(3f).toInt()
+            requireNotNull(visual).palette.apply(name, TaskProductVisualStyle.Type(15,400,22))
+            liveValues[metric]?.let { (number, unit) ->
+                requireNotNull(visual).palette.apply(number, TaskProductVisualStyle.Type(18,500,26))
+                requireNotNull(visual).palette.apply(unit, TaskProductVisualStyle.Type(15,400,22))
+                number.setTextColor(if(liveCompactChrome) requireNotNull(visual).palette.ink else metricColor(metric)); unit.setTextColor(if(liveCompactChrome) requireNotNull(visual).palette.ink else metricColor(metric))
+            }
+            name.setTextColor(if(liveCompactChrome) requireNotNull(visual).palette.ink else metricColor(metric))
+            val quantity = body.getChildAt(1) as LinearLayout
+            quantity.layoutParams = LayoutParams(-2,-2).apply { marginStart = dp(6f).toInt() }
+            quantity.visibility = VISIBLE
+            liveRanges[metric]?.visibility = GONE
+        }
+        rebuildProjection()
+    }
+
+
+    init {
+        orientation = VERTICAL
+        setBackgroundColor(visual?.palette?.surface ?: context.getColor(R.color.mobile_surface))
+        addView(header, LayoutParams(-1, -2))
+        addView(fixedAxisNotice, LayoutParams(-1, -2))
+        addView(plot, LayoutParams(-1, 0, 1f))
+        if (standalonePlotMinimumDp != null) {
+            // Dedicated history: slim centered controls precede the axes and real plot.
+            explanation.tag = "product/history/chart-explanation"
+            header.bringToFront()
+        }
+        visual?.palette?.let { style ->
+            listOf(compactNotice, explanation, referenceCaption, fixedAxisNotice).forEach { style.apply(it, TaskProductVisualStyle.auxiliary, true) }
+        }
+        if (visual != null && embeddedHistory) {
+            explanation.tag = "product/history/chart-explanation"
+            legend.tag = "product/history/chart-legend"
+        }
+        rebuildProjection()
+    }
+
+    private var standaloneLegendLeft = 0
+    private var standaloneLegendWidth = 0
+    private var standaloneLegendCenterPx = 0f
+    internal val standaloneLegendOverlapsAxes get() = standalonePlotMinimumDp != null && productRenderer?.standaloneLegendBand == true
+    private fun configureStandaloneLegendBand(width: Int) {
+        if (standalonePlotMinimumDp == null) return
+        val insets = requireNotNull(productRenderer).standaloneCaptionInsets(width, data)
+        val natural = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+        var wantedHeight = dp(48f).toInt()
+        val wanted = (0 until legend.childCount).sumOf { index ->
+            val body=(legend.getChildAt(index) as android.widget.FrameLayout).getChildAt(0)
+            body.measure(natural,natural);wantedHeight=maxOf(wantedHeight,body.measuredHeight)
+            maxOf(dp(48f).toInt(),body.measuredWidth + dp(16f).toInt())
+        }
+        standaloneLegendLeft = kotlin.math.ceil(insets?.first ?: 0f).toInt()
+        standaloneLegendWidth = (width - standaloneLegendLeft - kotlin.math.ceil(insets?.second ?: 0f).toInt()).coerceAtLeast(0)
+        requireNotNull(productRenderer).standaloneLegendBand = insets != null && explanation.visibility != VISIBLE && fixedAxisNotice.visibility != VISIBLE && wanted <= standaloneLegendWidth && wanted > 0 && wantedHeight <= dp(48f).toInt()
+        standaloneLegendCenterPx = requireNotNull(productRenderer).bounds(width, dp(1000f).toInt(), data, focusMetric, false).centerX() - standaloneLegendLeft
+    }
+    override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        if (standalonePlotMinimumDp == null) { super.onLayout(changed,l,t,r,b); return }
+        if (standaloneLegendOverlapsAxes) {
+            plot.layout(0,0,width,height)
+            header.layout(standaloneLegendLeft,0,standaloneLegendLeft+standaloneLegendWidth,header.measuredHeight)
+        } else {
+            header.layout(0,0,width,header.measuredHeight)
+            val noticeHeight = fixedAxisNoticeHeight(width)
+            fixedAxisNotice.layout(0,header.measuredHeight,width,header.measuredHeight+noticeHeight)
+            plot.layout(0,header.measuredHeight+noticeHeight,width,header.measuredHeight+noticeHeight+plot.measuredHeight)
+        }
+    }
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val height = (MeasureSpec.getSize(heightMeasureSpec) - paddingTop - paddingBottom).coerceAtLeast(0)
+        configureStandaloneLegendBand(MeasureSpec.getSize(widthMeasureSpec))
+        if (standaloneLegendOverlapsAxes) {
+            val width = MeasureSpec.getSize(widthMeasureSpec)
+            header.measure(MeasureSpec.makeMeasureSpec(standaloneLegendWidth, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(dp(48f).toInt(), MeasureSpec.EXACTLY))
+            plot.measure(MeasureSpec.makeMeasureSpec(width,MeasureSpec.EXACTLY),MeasureSpec.makeMeasureSpec(height,MeasureSpec.EXACTLY))
+            setMeasuredDimension(width,height)
+            return
+        }
+        if (liveCompactChrome) {
+            if (compactTop.layoutParams.height != liveHeaderHeightPx) compactTop.layoutParams.height = liveHeaderHeightPx
+            super.onMeasure(widthMeasureSpec,heightMeasureSpec)
+            return
+        }
+        if (standalonePlotMinimumDp != null) header.measure(widthMeasureSpec,
+            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+        val plotMinimum = standaloneMinimumPlotHeight(MeasureSpec.getSize(widthMeasureSpec)) ?: plot.minimumAxisHeight(MeasureSpec.getSize(widthMeasureSpec))
+        val headerMinimum = standaloneHeaderMinimumHeightPx ?: dp(48f).toInt()
+        val noticeHeight = fixedAxisNoticeHeight(MeasureSpec.getSize(widthMeasureSpec))
+        val compact = height < plotMinimum + headerMinimum + noticeHeight
+        if (compact != compactMode) {
+            compactMode = compact
+            compactNotice.visibility = if (compact) VISIBLE else GONE
+            plot.visibility = if (compact) GONE else VISIBLE
+            // A newly necessary notice must not start below an old legend scroll offset.
+            if (compact) header.scrollTo(0, 0)
+        }
+        // The notice replaces an unusable plot; only the native header scrolls.
+        val cap = (height - noticeHeight - if (compact) 0 else plotMinimum).coerceAtLeast(0)
+        header.measure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(cap, MeasureSpec.AT_MOST))
+        val wanted = header.measuredHeight.coerceAtMost(cap)
+        if (header.layoutParams.height != wanted) header.layoutParams.height = wanted
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    private fun rebuildProjection() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val allowYExpansion = lastYExpansionAt == 0L || now - lastYExpansionAt >= yExpansionIntervalMs
+        fun project(expandAllLiveAxes: Boolean) = FourMetricChartProjection.build(points, reference,
+            previousRanges, livePauseBaseline = liveChart, liveFlow = liveChart,
+            allowLiveExpansion = allowYExpansion, expectedLiveRanges = expectedRanges,
+            previousSteps = previousSteps, expandAllLiveAxes = expandAllLiveAxes, includeLiveWeight = liveChart,
+            fixedLiveAxes = liveChart && fixedAxes)
+        var projected = project(false)
+        if (liveChart && !fixedAxes && !yExpansionStarted && points.isNotEmpty() && projected.series.filter { it.metric in liveMetrics }.any { series ->
+                val before = previousRanges[series.metric] ?: ChartAxisScale.yAxis(
+                    series.metric.initialLow, series.metric.initialHigh, targetDivisions = 5).range
+                series.range != before
+            }) {
+            // The cup's first Y expansion expands every recipe-targeted axis in this same pass, so
+            // the four axes move together once instead of each finding its own trigger moment.
+            projected = project(true)
+            yExpansionStarted = true
+            lastYExpansionAt = now
+        }
+        // The live time window (0-10 s filling, then a scrolling 10 s window) comes from the
+        // projection; history/comparison keep their whole-cup end.
+        val target: FourMetricChartData = projected
+        // previousRanges tracks the committed target only; animation frames never feed back.
+        // An expansion (optional or clipping) starts a new 3 s batch window so the next optional
+        // expansion is evaluated for every live metric at once.
+        val expanded = liveChart && points.isNotEmpty() && target.series.filter { it.metric in liveMetrics }.any { series ->
+            val before = previousRanges[series.metric]
+            before == null || before != series.range
+        }
+        previousRanges = target.series.associate { it.metric to it.range }
+        previousSteps = target.series.associate { it.metric to it.step }
+        if (expanded) lastYExpansionAt = now
+        if (liveChart && displayedData(data).series.size != displayedData(target).series.size) requestLayout()
+        // Snap for static contexts, unattached probes, identity/selection changes and the first
+        // observation; progress-driven live changes animate.
+        val snap = !liveChart || fixedAxes || !isAttachedToWindow || snapAxisOnNextBuild ||
+            data.observedThroughMs == null || target.observedThroughMs == null
+        snapAxisOnNextBuild = false
+        if (snap) snapAxis(target) else animateAxis(target)
+        if (target.series.none { it.metric == selected }) selected = null
+        val metrics = if (embeddedHistory) target.series.map { it.metric } else if (liveChart) liveMetrics else historicalMetrics + listOfNotNull(ChartMetric.YIELD.takeIf { target.series.any { it.metric == ChartMetric.YIELD } })
+        buttons.keys.filter { it !in metrics }.toList().forEach { metric ->
+            legend.removeView(buttons.remove(metric))
+        }
+        metrics.forEach { metric ->
+            val button = buttons.getOrPut(metric) {
+                Button(context).apply {
+                    tag = "chart-metric:$metric"
+                    textSize = 14f
+                    isAllCaps = false
+                    backgroundTintList = null
+                    background = legendBackground()
+                    typeface = TaskTypography.face(context, 400)
+                    gravity = android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL
+                    elevation = 0f
+                    stateListAnimator = null
+                    setTextColor(metricColor(metric))
+                    minWidth = dp(48f).toInt(); minimumWidth = minWidth
+                    minHeight = dp(48f).toInt(); minimumHeight = minHeight
+                    setPadding(dp(6f).toInt(), dp(3f).toInt(), dp(6f).toInt(), dp(3f).toInt())
+                    setSingleLine(false); maxLines = Int.MAX_VALUE; ellipsize = null
+                    compoundDrawablePadding = dp(4f).toInt()
+                    setCompoundDrawablesRelative(MetricSwatch(metric), null, null, null)
+                    setOnClickListener {
+                        if (data.series.none { it.metric == metric }) {
+                            if (standalonePlotMinimumDp != null) showStandaloneMetricInfo(metric)
+                            return@setOnClickListener
+                        }
+                        selected = metric
+                        updateSelection()
+                        updateDescription()
+                        plot.invalidate()
+                        if (standalonePlotMinimumDp != null) showStandaloneMetricInfo(metric)
+                    }
+                }.also { button ->
+                    if (liveChart) addLiveTile(metric, button) else legend.addView(button)
+                }
+            }
+            // Stable instances preserve accessibility focus while samples arrive.
+            visual?.palette?.let { style ->
+                style.apply(button, TaskProductVisualStyle.auxiliary)
+                button.minHeight = style.dp(48); button.minimumHeight = style.dp(48)
+                button.setTextColor(metricColor(metric))
+            }
+            updateLegendText(metric, button)
+        }
+        // Weight may appear after the temperature button was created.
+        metrics.forEachIndexed { index, metric ->
+            val button = buttons.getValue(metric)
+            val tile = liveTiles[metric] ?: button
+            if (legend.indexOfChild(tile) != index) {
+                legend.removeView(tile)
+                legend.addView(tile, index)
+            }
+        }
+        if (inspectedTime != null && points.none { it.elapsedMs == inspectedTime }) {
+            inspectedTime = null
+            inspectionDialog?.dismiss()
+        }
+        updateSelection()
+        updateDescription()
+        plot.isEnabled = points.isNotEmpty()
+        plot.invalidate()
+    }
+
+    private fun showStandaloneMetricInfo(metric: ChartMetric) {
+        val palette = requireNotNull(visual).palette
+        val content = LinearLayout(context).apply { orientation = VERTICAL }
+        content.addView(palette.text(liveRanges[metric]?.text?.toString().orEmpty(), TaskProductVisualStyle.body, "chart-range:$metric"))
+        content.addView(palette.text(explanation.text, TaskProductVisualStyle.auxiliary, "product/history/metric-explanation"))
+        AppDialog.show(context, metricName(metric), content,
+            AppDialog.Action(context.getString(android.R.string.ok)) {})
+    }
+
+    private fun displayUnit(metric: ChartMetric) = if (liveChart && metric == ChartMetric.WATER) "mL" else metric.unit
+
+    private fun addLiveTile(metric: ChartMetric, button: Button) {
+        val palette = requireNotNull(visual).palette
+        val tile = android.widget.FrameLayout(context)
+        val body = LinearLayout(context).apply {
+            orientation = VERTICAL
+            if (standalonePlotMinimumDp != null) setPadding(dp(4f).toInt(), 0, dp(4f).toInt(), 0)
+            else setPadding(dp(8f).toInt(), dp(4f).toInt(), dp(8f).toInt(), dp(4f).toInt())
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        val name = palette.text(if (metric == ChartMetric.WEIGHT) context.getString(R.string.task_extraction_scale)
+            else metricName(metric), TaskProductVisualStyle.Type(14, 400, 20), "product/extraction/metric/$metric/name")
+        name.setTextColor(if(liveCompactChrome) requireNotNull(visual).palette.ink else metricColor(metric)); name.setCompoundDrawablesRelative(MetricSwatch(metric), null, null, null)
+        name.compoundDrawablePadding = dp(4f).toInt()
+        body.addView(name)
+        val quantity = LinearLayout(context).apply { orientation = HORIZONTAL; isBaselineAligned = true }
+        val number = palette.text("—", TaskProductVisualStyle.Type(24, 500, 32), "product/extraction/metric/$metric/number")
+        val unit = palette.text(displayUnit(metric), TaskProductVisualStyle.Type(14, 400, 20), "product/extraction/metric/$metric/unit")
+        number.setSingleLine(true); unit.setSingleLine(true)
+        number.setTextColor(if(liveCompactChrome) requireNotNull(visual).palette.ink else metricColor(metric)); unit.setTextColor(if(liveCompactChrome) requireNotNull(visual).palette.ink else metricColor(metric))
+        quantity.addView(number); quantity.addView(unit, LayoutParams(-2, -2).apply { marginStart = dp(4f).toInt() })
+        if (standalonePlotMinimumDp != null) {
+            body.removeView(name)
+            val row = StandaloneReadoutRow(context, palette.dp(6))
+            row.addView(name, ViewGroup.LayoutParams(-2, -2)); row.addView(quantity, ViewGroup.LayoutParams(-2, -2))
+            body.addView(row, LayoutParams(-1, -2))
+            palette.apply(number, TaskProductVisualStyle.Type(18, 500, 24))
+            palette.apply(unit, TaskProductVisualStyle.Type(14, 400, 20))
+        } else body.addView(quantity)
+        val range = palette.text("", TaskProductVisualStyle.Type(12, 400, 18), "chart-range:$metric", true)
+        body.addView(range)
+        if (standalonePlotMinimumDp != null) range.visibility = GONE
+        button.setCompoundDrawablesRelative(null, null, null, null)
+        button.text = ""; button.setPadding(0, 0, 0, 0)
+        tile.addView(body, android.widget.FrameLayout.LayoutParams(-1, -2, if (standalonePlotMinimumDp != null) android.view.Gravity.CENTER_VERTICAL else android.view.Gravity.TOP))
+        tile.addView(button, android.widget.FrameLayout.LayoutParams(-1, -1))
+        liveTiles[metric] = tile; liveValues[metric] = number to unit; liveRanges[metric] = range
+        legend.addView(tile)
+    }
+
+    private fun updateLegendText(metric: ChartMetric, button: Button) {
+        val series = data.series.firstOrNull { it.metric == metric }
+        if (liveChart) {
+            val latest = series?.current?.lastOrNull()?.lastOrNull()?.takeIf {
+                it.elapsedMs == data.observedThroughMs && metric !in unavailableLiveMetrics }
+            val paused = metric == ChartMetric.PRESSURE && latest != null && latest.elapsedMs in data.pauseBaselineMs
+            val value = if (paused) "—" else latest?.let { (if (it.estimated) "≈ " else "") + format(it.value) } ?: "—"
+            if (metric == ChartMetric.PRESSURE) gauge?.present(if (paused) null else latest?.value,
+                series?.range?.high ?: 12f,paused)
+            val range = series?.range?.let { "${format(it.low)}–${format(it.high)} ${displayUnit(metric)}" }
+                ?: context.getString(R.string.task_chart_missing_scale)
+            liveValues[metric]?.first?.let { if (it.text.toString() != value) it.text = value }
+            liveRanges[metric]?.let { if (it.text.toString() != range) it.text = range }
+            val name = if (metric == ChartMetric.WEIGHT) context.getString(R.string.task_extraction_scale) else metricName(metric)
+            button.contentDescription = "$name $value ${displayUnit(metric)}; $range; " +
+                (if (metric == ChartMetric.FLOW) context.getString(R.string.task_chart_flow_source) + "; " else "") +
+                (if (paused) context.getString(R.string.live_pressure_pause_explanation) + "; " else "") +
+                (if (metric == ChartMetric.FLOW && latest == null) context.getString(R.string.task_chart_flow_unavailable) + "; " else "") +
+                context.getString(R.string.task_chart_hint)
+            button.isEnabled = standalonePlotMinimumDp != null || series != null && (metric != ChartMetric.FLOW || latest != null)
+            return
+        }
+        if (series == null) {
+            val label = "${metricName(metric)} — ${metric.unit}\n${context.getString(R.string.task_chart_missing_scale)}"
+            if (button.text.toString() != label) button.text = label
+            button.contentDescription = label.replace('\n', ';')
+            button.isEnabled = false
+            return
+        }
+        button.isEnabled = true
+        val range = series.range
+        val latest = series.current.lastOrNull()?.lastOrNull()
+            ?.takeIf { it.elapsedMs == data.observedThroughMs }
+        val name = "${metricName(metric)} ${latest?.let { (if (it.estimated) "≈ " else "") + format(it.value) } ?: "—"} ${metric.unit}"
+        val fullTitle = "$name\n${format(range.low)}–${format(range.high)} ${metric.unit}"
+        val visibleTitle = if (embeddedHistory) "${metricName(metric)} ${metric.unit}" else fullTitle
+        if (button.text.toString() != visibleTitle) button.text = visibleTitle
+        button.contentDescription = fullTitle.replace('\n', ';') + "; " + context.getString(R.string.task_chart_hint)
+    }
+
+    private fun legendBackground(): Drawable {
+        fun fill(color: Int) = GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(8f)
+        }
+        // Keep focus/press feedback without giving each legend entry a permanent card.
+        val feedback = context.appColor(R.color.mobile_accent_soft)
+        val content = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), fill(feedback))
+            addState(intArrayOf(), fill(android.graphics.Color.TRANSPARENT))
+        }
+        return android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(feedback), content, fill(android.graphics.Color.WHITE))
+    }
+
+    private fun updateSelection() {
+        buttons.forEach { (metric, button) ->
+            // The initial pressure axis is focused without dimming other current curves.
+            val focused = focusMetric == metric
+            if(liveCompactChrome) liveTiles[metric]?.let { tile ->
+                val name=(tile.getChildAt(0) as LinearLayout).getChildAt(0) as TextView
+                val face=TaskTypography.face(context,if(focused) 500 else 400)
+                if(name.typeface!==face) name.typeface=face
+                val marker=if(focused) focusIndicators.getOrPut(metric) {MetricFocusIndicator(metric)} else null
+                if(tile.foreground!==marker) tile.foreground=marker
+            }
+            if (button.isSelected != focused) {
+                button.isSelected = focused
+                liveTiles[metric]?.background = requireNotNull(visual).palette.shape(
+                    if (focused && !liveCompactChrome && standalonePlotMinimumDp == null) requireNotNull(visual).palette.selected else android.graphics.Color.TRANSPARENT,
+                    radius = 8)
+                button.typeface = TaskTypography.face(context, if (visual != null) 400 else if (focused) 700 else 400)
+            }
+        }
+    }
+
+    private fun hasGaps() = listOf(points, reference).any { samples ->
+        samples.zipWithNext().any { (a, b) -> b.elapsedMs - a.elapsedMs > 1500 } ||
+            samples.any { it.weightHundredthsGram == null } && samples.any { it.weightHundredthsGram != null } ||
+            samples.any { it.brewing == false }
+    }
+
+    private fun fixedAxisWarning(): String {
+        if (!liveChart || !fixedAxes) return ""
+        val current = FixedChartAxes.overflow(data, visibleMetrics)
+        val reference = FixedChartAxes.overflow(data, visibleMetrics, reference = true)
+        return listOfNotNull(
+            if (current.any) context.getString(R.string.fixed_chart_overflow,
+                (listOfNotNull(context.getString(R.string.fixed_chart_time_overflow).takeIf { current.time }) +
+                    current.metrics.map(::metricName)).joinToString(" · ")) else null,
+            context.getString(R.string.fixed_chart_reference_overflow).takeIf { reference.any },
+        ).joinToString("\n")
+    }
+    private fun updateDescription() {
+        val axisWarning = fixedAxisWarning()
+        if (fixedAxisNotice.text.toString() != axisWarning) fixedAxisNotice.text = axisWarning
+        fixedAxisNotice.visibility = if (axisWarning.isEmpty()) GONE else VISIBLE
+        val notes = mutableListOf(
+            data.observedThroughMs?.let { context.getString(R.string.task_chart_summary_observed, seconds(it)) }
+                ?: context.getString(R.string.task_chart_summary_waiting),
+        )
+        if (axisWarning.isNotEmpty()) notes += axisWarning
+        val referenceNotes = if (reference.isNotEmpty()) listOfNotNull(
+            referenceLabel?.takeIf { it.isNotBlank() },
+            context.getString(R.string.task_chart_reference, metricName(focusMetric)).takeUnless { liveCompactChrome },
+        ) else emptyList()
+        val referenceText = referenceNotes.joinToString(" · ")
+        if (referenceCaption.text.toString() != referenceText) referenceCaption.text = referenceText
+        referenceCaption.visibility = if (referenceNotes.isEmpty()) GONE else VISIBLE
+        if (data.waterResetsMs.isNotEmpty() || data.referenceWaterResetsMs.isNotEmpty())
+            notes += context.getString(R.string.task_chart_water_reset)
+        if (hasGaps()) notes += context.getString(R.string.task_chart_gap)
+        fullExplanation = notes.joinToString(" · ")
+        val compact = compactRunningExplanation && visual != null && !embeddedHistory
+        if (liveChart && data.pauseBaselineMs.isNotEmpty()) notes += context.getString(R.string.live_pressure_pause_explanation)
+        val warnings = notes.drop(1)
+        val inline = if (standalonePlotMinimumDp != null) warnings.filter { it != axisWarning }.joinToString(" · ")
+            else if (liveChart) (listOf(context.getString(R.string.task_chart_hint)) + warnings).joinToString(" · ")
+            else if (compact) warnings.joinToString(" · ") else fullExplanation
+        if (explanation.text.toString() != inline) explanation.text = inline
+        explanation.visibility = if (standalonePlotMinimumDp != null) {
+            if (inline.isEmpty()) GONE else VISIBLE
+        } else if (liveCompactChrome || !liveChart && compact && warnings.isEmpty()) GONE else VISIBLE
+        plot.contentDescription = (notes + (if (allowSampleInspection) context.getString(R.string.task_chart_inspect_hint) else "") + context.getString(R.string.task_chart_hint) +
+            context.getString(R.string.task_chart_independent, metricName(focusMetric), displayUnit(focusMetric)) +
+            referenceNotes + displayedData(data).series.map { series ->
+            val latest = series.current.lastOrNull()?.lastOrNull()
+                ?.takeIf { it.elapsedMs == data.observedThroughMs &&
+                    (!liveChart || series.metric !in unavailableLiveMetrics) }
+            val name = if (liveChart && series.metric == ChartMetric.WEIGHT)
+                context.getString(R.string.task_extraction_scale) else metricName(series.metric)
+            context.getString(R.string.task_chart_latest, name,
+                if (liveChart && series.metric == ChartMetric.PRESSURE && latest?.elapsedMs in data.pauseBaselineMs) "—"
+                    else latest?.let { (if (it.estimated) "≈ " else "") + format(it.value) } ?: "—", displayUnit(series.metric))
+        }).joinToString("; ")
+        // Do not group the native clickable legend into one accessibility node.
+        contentDescription = null
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (liveChart) {
+            axisPreferences.registerOnSharedPreferenceChangeListener(axisPreferenceListener)
+            refreshAxisPreference()
+        }
+    }
+    override fun onDetachedFromWindow() {
+        axisPreferences.unregisterOnSharedPreferenceChangeListener(axisPreferenceListener)
+        dismissInspection()
+        finishAxisAnimation()
+        super.onDetachedFromWindow()
+    }
+
+    /** A hidden/detached chart must not keep a transition running; settle it immediately. */
+    private fun finishAxisAnimation() {
+        if (axisAnimator == null) return
+        axisLatestTarget?.let(::snapAxis)
+    }
+
+    /** Fragment show/hide does not detach this view, so the host closes inspection on pause. */
+    fun dismissInspection() {
+        stopRevealTransition()
+        finishAxisAnimation()
+        inspectionDialog?.dismiss()
+    }
+
+    private fun inspectSample() {
+        if (points.isEmpty() || inspectionDialog != null) return
+        // A live append must not move the observation under a user's finger.
+        val samples = points.toList()
+        val inspectedFlow = if (liveChart) CupFlowProjection.values(samples) else emptyList()
+        val body = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(20f).toInt(), dp(12f).toInt(), dp(20f).toInt(), dp(12f).toInt())
+        }
+        val readout = TextView(context).apply {
+            tag = "chart-sample-readout"
+            textSize = 18f
+            setTextColor(context.getColor(R.color.mobile_text))
+            setTextIsSelectable(true)
+        }
+        body.addView(ScrollView(context).apply { addView(readout) }, LayoutParams(-1, dp(220f).toInt()))
+        val slider = SeekBar(context).apply {
+            tag = "chart-sample-slider"
+            max = samples.lastIndex
+            isEnabled = samples.size > 1
+            contentDescription = context.getString(R.string.task_chart_inspect_hint)
+        }
+        body.addView(slider, LayoutParams(-1, dp(48f).toInt()))
+        fun show(index: Int) {
+            val point = samples[index]
+            inspectedTime = point.elapsedMs
+            val title = context.getString(R.string.task_chart_sample_time,
+                String.format(Locale.ROOT, "%.2f", point.elapsedMs / 1000.0))
+            readout.text = (listOf(title) + ChartInspection.values(point, liveChart, inspectedFlow.getOrNull(index), includeLiveWeight = liveChart).filterKeys { !liveChart || it in visibleMetrics }.map { (metric, value) ->
+                val displayed = value?.let { (if (metric == ChartMetric.YIELD && point.beverageSource == BeverageWeightSource.ESTIMATED) "≈ " else "") + String.format(Locale.ROOT,
+                    if (metric == ChartMetric.WEIGHT || metric == ChartMetric.FLOW || metric == ChartMetric.TEMPERATURE) "%.2f" else "%.1f", it) + " " + metric.unit }
+                    ?: context.getString(when (metric) {
+                        ChartMetric.PRESSURE -> R.string.task_chart_not_brewing
+                        ChartMetric.FLOW -> R.string.task_chart_flow_unavailable
+                        else -> R.string.task_chart_missing_scale
+                    })
+                "${metricName(metric)}: $displayed"
+            }).joinToString("\n\n")
+            if (android.os.Build.VERSION.SDK_INT >= 30) slider.stateDescription = title
+            else slider.contentDescription = title + "; " + context.getString(R.string.task_chart_inspect_hint)
+            plot.invalidate()
+        }
+        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) { show(progress) }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
+            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
+        })
+        val initial = ChartInspection.nearestIndex(samples, inspectedTime ?: samples.last().elapsedMs)!!
+        slider.progress = initial
+        show(initial)
+        inspectionDialog = AppDialog.show(context, context.getString(R.string.extraction_chart), body,
+            AppDialog.Action(context.getString(android.R.string.ok), onClick = {})).also { dialog ->
+                dialog.setOnDismissListener { inspectionDialog = null }
+            }
+    }
+
+    private fun metricName(metric: ChartMetric) = context.getString(when (metric) {
+        ChartMetric.PRESSURE -> R.string.task_chart_pressure
+        ChartMetric.WATER -> R.string.task_chart_water
+        ChartMetric.YIELD -> R.string.chart_series_yield
+        ChartMetric.WEIGHT -> R.string.task_chart_weight
+        ChartMetric.FLOW -> R.string.task_chart_flow
+        ChartMetric.TEMPERATURE -> R.string.task_chart_temperature
+    })
+    private fun metricColor(metric: ChartMetric): Int {
+        visual?.let { return if (embeddedHistory) it.metric(metric) else it.liveMetric(metric) }
+        val dark = resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        return Color.parseColor(when (metric) {
+            ChartMetric.PRESSURE -> if (dark) "#80B4FF" else "#176BD1"
+            ChartMetric.WATER -> if (dark) "#FFAE78" else "#C05A13"
+            ChartMetric.WEIGHT, ChartMetric.YIELD -> if (dark) "#FF8DB9" else "#C33F78"
+            ChartMetric.FLOW -> if (dark) "#64DEA3" else "#168A55"
+            ChartMetric.TEMPERATURE -> if (dark) "#A994FF" else "#654ACC"
+        })
+    }
+
+    private inner class MetricFocusIndicator(private val metric: ChartMetric):Drawable() {
+        private val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply {strokeWidth=dp(1.5f);strokeCap=Paint.Cap.ROUND}
+        override fun draw(canvas:Canvas) {
+            paint.color=metricColor(metric)
+            canvas.drawLine(dp(2f),bounds.bottom-dp(3f),dp(30f),bounds.bottom-dp(3f),paint)
+        }
+        override fun setAlpha(alpha:Int) {paint.alpha=alpha}
+        override fun setColorFilter(filter:android.graphics.ColorFilter?) {paint.colorFilter=filter}
+        @Deprecated("Deprecated in Android") override fun getOpacity()=android.graphics.PixelFormat.TRANSLUCENT
+    }
+
+    private inner class MetricSwatch(private val metric: ChartMetric) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = dp(2f) }
+        init { setBounds(0, 0, dp(18f).toInt(), dp(12f).toInt()) }
+        override fun draw(canvas: Canvas) {
+            paint.color = metricColor(metric)
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.pathEffect = if (!liveChart) null else when (metric) {
+                ChartMetric.WATER -> DashPathEffect(floatArrayOf(dp(9f), dp(5f)), 0f)
+                ChartMetric.TEMPERATURE -> DashPathEffect(floatArrayOf(dp(1f), dp(4f)), 0f)
+                else -> null
+            }
+            canvas.drawLine(bounds.left.toFloat(), bounds.exactCenterY(), bounds.right.toFloat(), bounds.exactCenterY(), paint)
+        }
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(filter: android.graphics.ColorFilter?) { paint.colorFilter = filter }
+        @Deprecated("Deprecated in Android") override fun getOpacity() = android.graphics.PixelFormat.TRANSLUCENT
+    }
+
+    /** Intrinsic width for the legend, with whole name/value wrapping in narrow or large-font windows. */
+    private class StandaloneReadoutRow(context: Context, private val gap: Int) : ViewGroup(context) {
+        private var inline = true
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val bounded = MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED
+            val width = MeasureSpec.getSize(widthMeasureSpec)
+            val natural = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+            val limit = if (bounded) MeasureSpec.makeMeasureSpec(width, MeasureSpec.AT_MOST) else natural
+            val name = getChildAt(0); val quantity = getChildAt(1)
+            name.measure(limit, natural); quantity.measure(limit, natural)
+            inline = !bounded || name.measuredWidth + gap + quantity.measuredWidth <= width
+            val wantedWidth = if (inline) name.measuredWidth + gap + quantity.measuredWidth else maxOf(name.measuredWidth, quantity.measuredWidth)
+            val wantedHeight = if (inline) maxOf(name.measuredHeight, quantity.measuredHeight) else name.measuredHeight + quantity.measuredHeight
+            setMeasuredDimension(resolveSize(wantedWidth, widthMeasureSpec), resolveSize(wantedHeight, heightMeasureSpec))
+        }
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            val name = getChildAt(0); val quantity = getChildAt(1)
+            fun place(view: View, x: Int, y: Int) {
+                val start = if (layoutDirection == LAYOUT_DIRECTION_RTL) width - x - view.measuredWidth else x
+                view.layout(start, y, start + view.measuredWidth, y + view.measuredHeight)
+            }
+            place(name, 0, if (inline) (height - name.measuredHeight) / 2 else 0)
+            place(quantity, if (inline) name.measuredWidth + gap else 0, if (inline) (height - quantity.measuredHeight) / 2 else name.measuredHeight)
+        }
+    }
+
+    /** Four readouts stay whole; actual text measurement decides one or two rows. */
+    private inner class LegendLayout(context: Context) : ViewGroup(context) {
+        private val separatorPaint=Paint(Paint.ANTI_ALIAS_FLAG).apply { color=visual?.liveSeparator ?: context.getColor(R.color.mobile_border);strokeWidth=dp(1f) }
+        override fun dispatchDraw(canvas: Canvas) {
+            super.dispatchDraw(canvas)
+            if(liveCompactChrome && naturalRow) for(i in 1 until childCount) {
+                val x=getChildAt(i).left-dp(3f)
+                canvas.drawLine(x,height/2f-dp(8f),x,height/2f+dp(8f),separatorPaint)
+            }
+        }
+        private val gap get() = dp(4f).toInt()
+        private var columns = 4
+        private var naturalRow = false
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val available = MeasureSpec.getSize(widthMeasureSpec)
+            naturalRow=false
+            if((liveCompactChrome && resources.configuration.orientation!=android.content.res.Configuration.ORIENTATION_PORTRAIT) || standalonePlotMinimumDp != null) {
+                val unspecified=MeasureSpec.makeMeasureSpec(0,MeasureSpec.UNSPECIFIED)
+                val widths=(0 until childCount).map { i ->
+                    val body=(getChildAt(i) as android.widget.FrameLayout).getChildAt(0)
+                    body.measure(unspecified,unspecified)
+                    body.measuredWidth+dp(16f).toInt()
+                }
+                if(widths.sum()<=available) {
+                    var wantedHeight=dp(48f).toInt()
+                    widths.forEachIndexed { i,w ->
+                        val body=(getChildAt(i) as android.widget.FrameLayout).getChildAt(0)
+                        wantedHeight=maxOf(wantedHeight,body.measuredHeight)
+                    }
+                    widths.forEachIndexed { i,w -> getChildAt(i).measure(MeasureSpec.makeMeasureSpec(w,MeasureSpec.EXACTLY),MeasureSpec.makeMeasureSpec(wantedHeight,MeasureSpec.EXACTLY)) }
+                    naturalRow=true
+                    setMeasuredDimension(available,wantedHeight)
+                    return
+                }
+            }
+            val wide = ((available - gap * 3) / 4).coerceAtLeast(1)
+            var singleRowFits = true
+            var standaloneNaturalWidth = 0
+            fun wholeSingleLine(view: View): Boolean = if (view.visibility == GONE) true else when (view) {
+                is TextView -> view.layout?.let { layout ->
+                    layout.lineCount <= 1 && (0 until layout.lineCount).all { layout.getEllipsisCount(it) == 0 }
+                } ?: false
+                is ViewGroup -> (0 until view.childCount).all { wholeSingleLine(view.getChildAt(it)) }
+                else -> true
+            }
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                if (liveChart) {
+                    // Font scaling grows height normally. Only horizontal content fit decides wrapping.
+                    // The body's natural width includes the name/swatch, atomic number+unit, range and padding.
+                    val body = (child as android.widget.FrameLayout).getChildAt(0)
+                    val natural = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
+                    body.measure(natural, natural)
+                    standaloneNaturalWidth = maxOf(standaloneNaturalWidth, body.measuredWidth)
+                    if (body.measuredWidth > wide || !wholeSingleLine(body)) singleRowFits = false
+                } else {
+                    child.measure(MeasureSpec.makeMeasureSpec(wide, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                    if ((child as Button).lineCount > 2 || child.measuredHeight > dp(64f)) singleRowFits = false
+                }
+            }
+            columns = if (liveCompactChrome && resources.configuration.orientation==android.content.res.Configuration.ORIENTATION_PORTRAIT) 2 else if (singleRowFits) 4 else 2
+            if (standalonePlotMinimumDp != null && standaloneNaturalWidth > (available - gap) / 2) columns = 1
+            val childWidth = ((available - gap * (columns - 1)) / columns).coerceAtLeast(1)
+            var rowHeight = 0
+            var totalHeight = 0
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                if (liveChart) {
+                    // FrameLayout's MATCH_PARENT second pass can narrow the body after its
+                    // wrap-content height was chosen. Measure the final column first instead.
+                    val body = (child as android.widget.FrameLayout).getChildAt(0)
+                    body.measure(MeasureSpec.makeMeasureSpec(childWidth, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                    val tileHeight = maxOf(dp(48f).toInt(), body.measuredHeight)
+                    child.measure(MeasureSpec.makeMeasureSpec(childWidth, MeasureSpec.EXACTLY),
+                        MeasureSpec.makeMeasureSpec(tileHeight, MeasureSpec.EXACTLY))
+                } else child.measure(MeasureSpec.makeMeasureSpec(childWidth, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED))
+                rowHeight = maxOf(rowHeight, child.measuredHeight)
+                if (i % columns == columns - 1 || i == childCount - 1) {
+                    totalHeight += rowHeight + if (i == childCount - 1) 0 else gap
+                    rowHeight = 0
+                }
+            }
+            setMeasuredDimension(available, totalHeight)
+        }
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            if(naturalRow) {
+                var x=if (standalonePlotMinimumDp != null) ((width - (0 until childCount).sumOf { getChildAt(it).measuredWidth }) / 2).coerceAtLeast(0) else 0
+                for(i in 0 until childCount) {
+                    val child=getChildAt(i)
+                    val start=if(layoutDirection==View.LAYOUT_DIRECTION_RTL) width-x-child.measuredWidth else x
+                    child.layout(start,0,start+child.measuredWidth,child.measuredHeight)
+                    x+=child.measuredWidth
+                }
+                if (standalonePlotMinimumDp != null && childCount > 0) {
+                    var visibleLeft = Int.MAX_VALUE; var visibleRight = Int.MIN_VALUE
+                    fun include(view: View) {
+                        if (view.visibility != VISIBLE) return
+                        if (view is TextView && view.text.isNotEmpty()) {
+                            val rect = android.graphics.Rect(0, 0, view.width, view.height)
+                            offsetDescendantRectToMyCoords(view, rect)
+                            visibleLeft = minOf(visibleLeft, rect.left); visibleRight = maxOf(visibleRight, rect.right)
+                        } else if (view is ViewGroup) for (index in 0 until view.childCount) include(view.getChildAt(index))
+                    }
+                    for (index in 0 until childCount) include((getChildAt(index) as android.widget.FrameLayout).getChildAt(0))
+                    if (visibleLeft <= visibleRight) {
+                        val target = if (standaloneLegendOverlapsAxes) standaloneLegendCenterPx else width / 2f
+                        val delta = kotlin.math.round(target - (visibleLeft + visibleRight) / 2f).toInt()
+                            .coerceIn(-(0 until childCount).minOf { getChildAt(it).left },
+                                width - (0 until childCount).maxOf { getChildAt(it).right })
+                        for (index in 0 until childCount) getChildAt(index).offsetLeftAndRight(delta)
+                    }
+                }
+                return
+            }
+            var y = 0
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                val column = i % columns
+                val x = column * (child.measuredWidth + gap)
+                val childLeft = if (layoutDirection == View.LAYOUT_DIRECTION_RTL) width - x - child.measuredWidth else x
+                child.layout(childLeft, y, childLeft + child.measuredWidth, y + child.measuredHeight)
+                if (column == columns - 1 || i == childCount - 1) {
+                    val start = i - column
+                    y += (start..i).maxOf { getChildAt(it).measuredHeight } + gap
+                }
+            }
+        }
+        override fun generateDefaultLayoutParams() = ViewGroup.LayoutParams(-2, -2)
+    }
+
+    private inner class MetricPlot(context: Context) : View(context) {
+        private val endpointLabels=LiveEndpointLabelLayer(context,::metricColor)
+        private val plotBounds = RectF()
+        init {
+            isFocusable = true
+            if (allowSampleInspection) setOnClickListener { inspectSample() }
+        }
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            if (allowSampleInspection && event.actionMasked == MotionEvent.ACTION_UP && plotBounds.contains(event.x, event.y) && points.isNotEmpty()) {
+                val fraction = ((event.x - plotBounds.left) / plotBounds.width()).coerceIn(0f, 1f)
+                val start = if (liveChart) renderTimeStart else data.timeStartMs
+                val end = if (liveChart) renderTimeEnd else data.timeEndMs
+                val time = start + (fraction.toDouble() * (end - start)).toLong()
+                inspectedTime = ChartInspection.nearestIndex(points, time)?.let { points[it].elapsedMs }
+            }
+            return super.onTouchEvent(event)
+        }
+        val labels = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = TaskTypography.face(context)
+            textSize = AppTextUnits.pixels(resources, 11.0f)
+            color = context.getColor(R.color.chart_label)
+        }
+        private val grid = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = context.getColor(R.color.chart_grid); strokeWidth = dp(1f)
+        }
+        private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+        private val path = Path()
+        fun minimumAxisHeight(width: Int): Int {
+            val fm = labels.fontMetrics
+            val dynamic = standalonePlotMinimumHeightPx ?: productRenderer?.let {
+                if (embeddedHistory) it.minimumEmbeddedHistoryHeight() else it.minimumAxisHeight(width, displayedData(data), focusMetric)
+            } ?: ceil((fm.descent - fm.ascent) * 4.5f + dp(32f)).toInt()
+            return if (embeddedHistory) dynamic else maxOf(dynamic, ceil(dp(96f)).toInt())
+        }
+        private fun axisColumns() = data.series.associate { series ->
+            val strings = (0..4).map { format(series.range.low + (series.range.high - series.range.low) * it / 4) } + series.metric.unit
+            series.metric to (strings.maxOf { labels.measureText(it) } + dp(8f))
+        }
+        fun showsAllAxes(availableWidth: Int): Boolean {
+            productRenderer?.let { return it.allAxes(availableWidth, displayedData(data)) }
+            val gutters = axisColumns().values.sum() + dp(10f)
+            return TaskLayoutPolicy.chartAxes((availableWidth / resources.displayMetrics.density).toInt(),
+                ceil(gutters / resources.displayMetrics.density).toInt()) == TaskChartAxisMode.ALL_SCALES
+        }
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            productRenderer?.let {
+                // While the axis animates, keep the gutter width on the target labels.
+                it.layoutAxis = if (liveChart && axisAnimator != null) axisTargetState else null
+                val rendered = if (liveChart)
+                    displayedData(data.copy(timeStartMs = renderTimeStart, timeEndMs = renderTimeEnd.coerceAtLeast(1)))
+                else data
+                plotBounds.set(it.draw(canvas, width, height, rendered, focusMetric, selected, false, inspectedTime,
+                    if (liveChart) revealThroughMs else null, if (liveChart) unavailableLiveMetrics else emptySet(), simpleLivePresentation=liveCompactChrome))
+                if(liveChart && liveCompactChrome && !(fixedAxes && (data.observedThroughMs ?: 0L) > FixedChartAxes.TIME_END_MS) && endpointLabels.draw(canvas,plotBounds,rendered,revealThroughMs,unavailableLiveMetrics,traceIdentity)) postInvalidateOnAnimation()
+                return
+            }
+            val fm = labels.fontMetrics
+            val lineHeight = fm.descent - fm.ascent
+            val outer = dp(5f)
+            val axis = data.series.first { it.metric == focusMetric }
+            val left = outer + axisColumns().getValue(focusMetric)
+            val right = width - outer - dp(5f)
+            val top = lineHeight * 2 + dp(12f)
+            val bottom = height - lineHeight * 1.5f - dp(12f)
+            // Parent measurement exposes the native notice instead of a too-short plot.
+            // Also reject overlapping ticks if this child is ever drawn independently.
+            plotBounds.setEmpty()
+            if (right <= left || bottom - top < lineHeight + dp(8f)) return
+            plotBounds.set(left, top, right, bottom)
+            val rows = ((bottom - top) / (lineHeight + dp(18f))).toInt().plus(1).coerceIn(2, 4)
+            labels.textAlign = Paint.Align.LEFT
+            val columnX = outer
+            fun drawAxis(series: MetricChartSeries, x: Float) {
+                labels.color = metricColor(series.metric)
+                labels.textAlign = Paint.Align.LEFT
+                canvas.drawText(series.metric.unit, x, dp(3f) - fm.ascent, labels)
+                for (row in 0 until rows) {
+                    val fraction = row.toFloat() / (rows - 1)
+                    val py = bottom - (bottom - top) * fraction
+                    canvas.drawText(format(series.range.low + (series.range.high - series.range.low) * fraction),
+                        x, py - (fm.ascent + fm.descent) / 2, labels)
+                }
+            }
+            drawAxis(axis, columnX)
+            for (row in 0 until rows) {
+                val py = bottom - (bottom - top) * row / (rows - 1)
+                canvas.drawLine(left, py, right, py, grid)
+            }
+            labels.color = context.getColor(R.color.chart_label)
+            val zero = "0"; val end = seconds(data.timeEndMs) + " s"; val middle = seconds(data.timeEndMs / 2)
+            val xMiddle = (left + right) / 2
+            val timeY = bottom + lineHeight / 2 + dp(4f) - fm.ascent
+            labels.textAlign = Paint.Align.LEFT; canvas.drawText(zero, left, timeY, labels)
+            labels.textAlign = Paint.Align.RIGHT; canvas.drawText(end, right, timeY, labels)
+            if (xMiddle - labels.measureText(middle) / 2 > left + labels.measureText(zero) + dp(8f) &&
+                xMiddle + labels.measureText(middle) / 2 < right - labels.measureText(end) - dp(8f)) {
+                labels.textAlign = Paint.Align.CENTER; canvas.drawText(middle, xMiddle, timeY, labels)
+            }
+            fun x(ms: Long) = left + (right - left) * (ms.toDouble() / data.timeEndMs).toFloat()
+            fun y(value: Float, range: ChartRange) = bottom - (bottom - top) * (value - range.low) / (range.high - range.low)
+            canvas.save()
+            canvas.clipRect(left, top, right, bottom)
+            fun drawSeries(series: MetricChartSeries, historic: Boolean) {
+                val segments = if (historic) series.reference else series.current
+                stroke.color = metricColor(series.metric)
+                stroke.alpha = if (historic) 135 else if (selected == null || selected == series.metric) 255 else 190
+                stroke.strokeWidth = dp(if (historic) 1.5f else 2f)
+                stroke.pathEffect = if (historic) DashPathEffect(floatArrayOf(dp(5f), dp(4f)), 0f) else null
+                stroke.strokeCap = Paint.Cap.ROUND
+                for (segment in segments) {
+                    path.reset()
+                    segment.forEachIndexed { index, value ->
+                        if (index == 0) path.moveTo(x(value.elapsedMs), y(value.value, series.range))
+                        else path.lineTo(x(value.elapsedMs), y(value.value, series.range))
+                    }
+                    canvas.drawPath(path, stroke)
+                    if (segment.size == 1) {
+                        stroke.style = Paint.Style.FILL
+                        val point = segment.first()
+                        canvas.drawCircle(x(point.elapsedMs), y(point.value, series.range), dp(2f), stroke)
+                        stroke.style = Paint.Style.STROKE
+                    }
+                }
+            }
+            data.series.forEach { drawSeries(it, true) }
+            data.series.sortedBy { it.metric == selected }.forEach { drawSeries(it, false) }
+            data.observedThroughMs?.let { canvas.drawLine(x(it), top, x(it), bottom, grid) }
+            inspectedTime?.let { time ->
+                stroke.color = context.getColor(R.color.mobile_text)
+                stroke.alpha = 255
+                stroke.strokeWidth = dp(1.5f)
+                stroke.pathEffect = DashPathEffect(floatArrayOf(dp(3f), dp(3f)), 0f)
+                canvas.drawLine(x(time), top, x(time), bottom, stroke)
+                stroke.pathEffect = null
+            }
+            canvas.restore()
+            if (points.isEmpty() && reference.isEmpty()) {
+                val empty = context.getString(R.string.chart_empty_title)
+                if (labels.measureText(empty) <= right - left) {
+                    labels.textAlign = Paint.Align.CENTER
+                    canvas.drawText(empty, xMiddle, (top + bottom) / 2 - (fm.ascent + fm.descent) / 2, labels)
+                }
+            }
+        }
+    }
+
+    private fun dp(value: Float) = value * resources.displayMetrics.density
+    private fun format(value: Float) = String.format(Locale.ROOT, "%.1f", value)
+    private fun seconds(ms: Long) = String.format(Locale.ROOT, "%.1f", ms / 1000.0)
+}

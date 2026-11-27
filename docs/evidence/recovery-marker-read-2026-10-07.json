@@ -1,0 +1,47 @@
+{
+  "date": "2026-10-07",
+  "scope": "test-only actual file reads through detached Service recovery lazies; no production behavior changes",
+  "local": {
+    "log": "/private/tmp/hoyi-marker-read-matrix-fixture.log",
+    "result": "BUILD SUCCESSFUL",
+    "tasks": 125,
+    "seconds": 18,
+    "checks": [
+      "assembleMockAndroidTest",
+      "lintDebug",
+      "lintMock",
+      "shell syntax",
+      "diff whitespace"
+    ]
+  },
+  "expectedAndroid": {
+    "recordFixtures": 20,
+    "blockedEntries": 108,
+    "absentClear": 2,
+    "tareFixtures": 4,
+    "realDisk": true,
+    "noBle": true,
+    "detached": true
+  },
+  "androidRuntime": "verified actual Mock lifecycle artifacts",
+  "limitations": [
+    "No Hub or physical dispatch in these fixtures",
+    "Absent marker only means no current persisted pending record, not evidence of old app hardware completion",
+    "Tare fixture tests restored state only, not physical zero or startup lifecycle",
+    "Corrupt machine marker blocks UNKNOWN; no UI unlock added"
+  ],
+  "review": "independent review no blockers; production read expectations, 20/108/2/4 counts, private isolation and cleanup verified",
+  "sourceCommit": "6ff0ac73f417c1f2b5e7f817f7a8bce97d5219b6",
+  "cloudRuns": {
+    "native": 37594973075,
+    "mockLifecycle": 37594972905,
+    "mockUpgrade": 37594972892
+  },
+  "cloudStatus": "new recovery read matrix actual Android artifacts verified; not hardware or registered Service proof",
+  "cloudMock": {
+    "run": 37594972905,
+    "artifactDirectory": "/private/tmp/hoyi-marker-read-mock-37594972905",
+    "marker": "RECOVERY_MARKER_READ_CHECKS_PASSED recordFixtures=20 blockedEntries=108 absentClear=2 tareFixtures=4 realDisk=true noBle=true detached=true",
+    "result": "Mock lifecycle checks passed"
+  }
+}

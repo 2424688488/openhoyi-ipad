@@ -1,0 +1,58 @@
+{
+  "change": "Four ordinary readback watchdogs move deadline and expiry-time serial selection into pure session coordinator; original Handler remains host scheduler",
+  "local": {
+    "newTests": 24,
+    "originalStubFailures": 12,
+    "finalTests": "24 passed",
+    "sessionNamedScenarios": 92,
+    "independentReview": "no blocking findings; four Service branches statically compared",
+    "fullBuild": "success in 50s",
+    "fullBuildTasks": 219,
+    "diffCheck": "success"
+  },
+  "covered": [
+    "Original 6000/12000/8000/12000ms delay",
+    "Live serial snapshot read at expiry, shared by tracker timeout and recovery callback",
+    "Unchanged serials cannot reconcile timeout",
+    "Stale token, confirmed transaction and old timer for new transaction suppressed",
+    "Duplicate scheduler callback does not publish duplicate Unknown",
+    "Durable intent never cleared by coordinator"
+  ],
+  "boundaries": [
+    "Fake scheduler, not real Android timer runtime proof",
+    "Host Handler removal unchanged; not full registered Service lifecycle proof",
+    "BrewWait 600000ms guarded cancellation remains separate",
+    "No storage, BLE, automatic retry or acknowledgement added",
+    "No hardware validation"
+  ],
+  "cloudPending": {},
+  "sourceCommit": "cbd36602ef981d046c5881c76da4c1ef86019c74",
+  "cloudVerified": {
+    "mockUpgrade": {
+      "run": 37414739396,
+      "result": "success",
+      "actualArtifactRead": true,
+      "scope": "same-current-source/schema Mock 1->2 on qemu; not Alpha/history migration"
+    },
+    "native": {
+      "run": 37414739328,
+      "result": "success",
+      "actualLogRead": true,
+      "scope": "native build/checks and 12 temporary release guards; no install"
+    },
+    "mockLifecycle": {
+      "run": 37414739586,
+      "result": "success",
+      "actualArtifactRead": true,
+      "source": "cbd3660",
+      "scope": "existing 16 language/5 audio markers and two 80-page matrices; excludes later new WAITING/expiry fixture"
+    }
+  },
+  "cloudStatusOnly": {
+    "mockUiCapture": {
+      "run": 37414739333,
+      "result": "success",
+      "imagesNotReviewed": true
+    }
+  }
+}

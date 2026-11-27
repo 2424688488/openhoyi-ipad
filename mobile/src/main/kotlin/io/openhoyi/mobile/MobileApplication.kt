@@ -1,0 +1,350 @@
+package io.openhoyi.mobile
+
+import android.app.Application
+import android.content.Context
+import android.content.res.Resources
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
+import io.openhoyi.trace.TraceStore
+import io.openhoyi.trace.TraceAppInfo
+import java.io.File
+
+/** Process-owned writer, independent of Activity and service restarts. */
+class MobileApplication : Application() {
+    init { AiSdkLogging.install() }
+    internal var offlinePreviewProcessReady = false
+        private set
+    internal val pageBackgrounds by lazy { AppBackgroundStore(this) }
+    internal lateinit var appearancePreferences: AppAppearancePreference
+        private set
+    internal lateinit var languagePreferences: AppLanguagePreference
+        private set
+    internal lateinit var fontSizePreferences: AppFontSizePreference
+        private set
+    private lateinit var languageContext: AppLanguageContextProvider
+    internal lateinit var releaseUpdates: ReleaseUpdateOwner
+        private set
+    internal val diagnosticStorage by lazy { DiagnosticStorageOwner(this) }
+    internal val visibility = AppVisibility()
+    internal val serviceAvailability = ServiceAvailability()
+    internal val manualShotPresentation = ManualShotPresentationGate()
+    internal lateinit var autoConnect:DeviceAutoConnectOwner
+        private set
+    internal val feedbackPreferences by lazy {
+        BrewFeedbackPreference(object : BrewFeedbackPreference.Storage {
+            override fun read(): Boolean = getSharedPreferences("brew_feedback", MODE_PRIVATE).getBoolean("enabled", false)
+            override fun write(enabled: Boolean): Boolean = getSharedPreferences("brew_feedback", MODE_PRIVATE)
+                .edit().putBoolean("enabled", enabled).commit()
+        })
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        // The exported Mock fixture has its own process. It must not construct owners that
+        // can inspect/update downloads or initialize device/session preferences.
+        if (BuildConfig.MOCK_MODE) {
+            val process = ownProcessName()
+            offlinePreviewProcessReady = aiOfflinePreviewProcess(true, packageName, process)
+            // Unknown names fail closed too: never initialize owners on an unverified Mock process.
+            if (!aiMockOwnerInitializationAllowed(true, packageName, process)) return
+        }
+        if (BuildConfig.MOCK_MODE) visibility.observe("mock-lifecycle-diagnostics") {
+            android.util.Log.i("OpenHoyiLifecycle", if (it) "visible" else "hidden")
+        }
+        autoConnect=DeviceAutoConnectOwner(this)
+        registerActivityLifecycleCallbacks(AppVisibilityCallbacks(visibility))
+        releaseUpdates = ReleaseUpdateOwner(this)
+        if (!BuildConfig.MOCK_MODE) Thread({
+            // Load preferences before a terminal BLE event; a cold startup never waits on review.
+            runCatching { shotReviews.warmup() }
+        }, "automatic-shot-review-init").apply { isDaemon = true; start() }
+    }
+
+    override fun onTerminate(){
+        if (::autoConnect.isInitialized) autoConnect.close()
+        super.onTerminate()
+    }
+
+    private fun ownProcessName(): String? = runCatching {
+        if (android.os.Build.VERSION.SDK_INT >= 28) Application.getProcessName()
+        else (getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager)?.runningAppProcesses
+            ?.firstOrNull { it.pid == android.os.Process.myPid() }?.processName
+    }.getOrNull()
+
+    override fun attachBaseContext(base: Context) {
+        appearancePreferences = AppAppearancePreference(SharedAppearanceStorage(base))
+        val prefs = base.getSharedPreferences("app_language", MODE_PRIVATE)
+        languagePreferences = AppLanguagePreference(object : AppLanguagePreference.Storage {
+            override fun read(): String? = prefs.getString("tag", null)
+            override fun write(tag: String): Boolean = prefs.edit().putString("tag", tag).commit()
+        })
+        val fontPrefs = base.getSharedPreferences("app_typography", MODE_PRIVATE)
+        fontSizePreferences = AppFontSizePreference(object : AppFontSizePreference.Storage {
+            override fun read(): String? = fontPrefs.getString("size", null)
+            override fun write(key: String): Boolean = fontPrefs.edit().putString("size", key).commit()
+        })
+        languageContext = AppLanguageContextProvider(base, { fontSizePreferences.current }) { languagePreferences.current }
+        super.attachBaseContext(base)
+    }
+    override fun getResources(): Resources =
+        if (::languageContext.isInitialized) languageContext.context().resources else super.getResources()
+
+    internal val leverRecipes by lazy {
+        val prefs = getSharedPreferences("machine_lever_recipes", MODE_PRIVATE)
+        MachineLeverRecipeStore(object : MachineLeverRecipeStore.Storage {
+            override fun read(): String? = prefs.getString("journal", null)
+            override fun write(value: String): Boolean = prefs.edit().putString("journal", value).commit()
+        })
+    }
+
+    val logs: TraceStore by lazy { TraceStore(File(filesDir, "traces"), appInfo = TraceAppInfo(
+        BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE.toLong(), BuildConfig.BUILD_TYPE,
+    )) }
+    val curves: CurveLibrary by lazy {
+        val factory = FactoryCurveCatalog.load(assets.open("factory_curves_v3.tsv"))
+        val proof = runCatching {
+            FactoryWireProof.load(assets.open("factory_wire_v1.tsv"), factory,
+                assets.open("factory_slot_wire_v1.tsv"))
+        }
+            .onFailure { logs.record("factory.wire_proof_failed", mapOf("type" to it.javaClass.simpleName)) }
+            .getOrNull()
+        CurveLibrary(factory, proof, draftsProvider = { customCurvesResult.getOrNull()?.items().orEmpty() }, enableCustomPressureExecution = true,
+            presetBinding = { slot, stored -> customCurvesResult.getOrNull()?.presetBinding(slot, stored) ?: stored })
+    }
+    internal val curveDeletionGuards = mutableMapOf<String, (String) -> Boolean>()
+    internal var pendingCurveDeletion: CustomCurveStore.Deletion? = null
+    internal fun deleteCurve(item: CurveLibraryItem): CustomCurveStore.Deletion {
+        check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+        val prefs = getSharedPreferences("presets", MODE_PRIVATE)
+        val bindings = (1..5).mapNotNull { slot -> prefs.getString(PresetSlots.key(slot), null)?.let { slot to it } }.toMap()
+        return customCurvesResult.getOrThrow().delete(item.id, bindings, item.customDocument) {
+            curveDeletionGuards.values.none { it(item.id) }
+        }.also { pendingCurveDeletion = it }
+    }
+    internal fun historicalCurveName(id: String): String? =
+        runCatching { curves.find(id)?.name }.getOrNull() ?: customCurvesResult.getOrNull()?.historicalName(id)
+
+    internal val completionShotReview = CompletionShotReview()
+    internal val completionShotReviewAccess by lazy { CompletionShotReviewAccess(this, completionShotReview) }
+
+    private val shotReviewOwner = lazy { AppShotReview(this) }
+    internal val shotReviews get() = shotReviewOwner.value
+    internal fun updateShotReviewRetention(ids: Set<String>) {
+        if (shotReviewOwner.isInitialized() && !BuildConfig.MOCK_MODE) shotReviews.updateRetained(ids)
+    }
+    internal fun shotReviewConfig(): ShotReviewConfig? =
+        if (shotReviewOwner.isInitialized()) shotReviews.config(languagePreferences.current) else null
+
+    val samples: ShotSamplesRepository by lazy {
+        ShotSamplesRepository(File(filesDir, "shot_samples")) { error ->
+            logs.record("shot.samples_error", mapOf("type" to error.javaClass.simpleName))
+        }
+    }
+    internal val shotHistoryStorage by lazy {
+        val prefs = getSharedPreferences("shot_history", MODE_PRIVATE)
+        CommittedShotHistoryStorage(
+            readMain = { prefs.getString("entries_v1", "") ?: "" },
+            readSidecar = { prefs.getString(ShotTimingSidecar.KEY, null) },
+            commitBoth = { value, timing ->
+                prefs.edit().putString("entries_v1", value)
+                    .putString(ShotTimingSidecar.KEY, timing).commit()
+            },
+        )
+    }
+    val history: ShotHistory by lazy {
+        ShotHistory(shotHistoryStorage, onTimingEvidenceError = { error ->
+            runCatching { logs.record("shot.timing_evidence_unavailable", mapOf("type" to error.javaClass.simpleName)) }
+        }, onObservedUse = { entry ->
+            runCatching { curveUsageResult.getOrThrow().record(entry.id, entry.curveId, entry.startedAtMs) }
+                .onFailure { logs.record("curve.usage_unavailable", mapOf("type" to it.javaClass.simpleName)) }
+        }, onEntryChanged = { entry ->
+            val result = runCatching {
+                val journal = journalStoreResult.getOrThrow()
+                journal.observe(entry.journalObservation())
+            }
+            if (result.isSuccess && entry.curveId != "manual") {
+                runCatching {
+                    val journal = journalStoreResult.getOrThrow()
+                    val preparation = beanPreparationResult.getOrThrow()
+                    if (preparation.current()?.shotId == entry.id) {
+                        preparation.associatePending(journal, beanInventoryResult.getOrThrow())
+                    }
+                }.onFailure { error ->
+                    runCatching { logs.record("bean.journal_association_pending", mapOf("type" to error.javaClass.simpleName)) }
+                }
+            }
+            journalObservationFailure = result.exceptionOrNull()
+            result.onFailure { error ->
+                runCatching { logs.record("journal.observation_unavailable", mapOf("type" to error.javaClass.simpleName)) }
+            }
+        }).also { recent ->
+            runCatching { journalStoreResult.getOrThrow().reconcileRecent(recent.entries.map { it.journalObservation() }) }
+                .onSuccess {
+                    journalObservationFailure = null
+                    recoverBeanAssociation(journalStoreResult.getOrThrow())
+                }
+                .onFailure { error ->
+                    journalObservationFailure = error
+                    runCatching { logs.record("journal.reconcile_pending", mapOf("type" to error.javaClass.simpleName)) }
+                }
+            samples.prune(recent.entries.map(ShotHistory.Entry::id).toSet())
+        }
+    }
+    /** Called only by an attached history view on the main thread after its existing async read. */
+    internal fun recoverViewedSampleCoverage(entry: ShotHistory.Entry, points: List<ShotPoint>): ShotHistory.Entry {
+        if (entry.observedMachineElapsedSeconds != null || entry.observedSampleCoverageMs != null) return entry
+        val coverage = observedSampleCoverage(points) ?: return entry
+        return runCatching {
+            val recent = history.entries.firstOrNull { it.id == entry.id }
+            if (recent != null) {
+                require(recent.curveId == entry.curveId && recent.startedAtMs == entry.startedAtMs)
+                history.recoverSampleCoverage(entry.id, points)
+                history.entries.first { it.id == entry.id }
+            } else {
+                val journal = journalResult.getOrThrow()
+                val stored = journal.find(entry.id) ?: return@runCatching entry
+                require(stored.observation.curveId == entry.curveId && stored.observation.startedAtMs == entry.startedAtMs)
+                if (stored.observation.observedMachineElapsedSeconds != null || stored.observation.observedSampleCoverageMs != null)
+                    return@runCatching stored.observation.historySummary()
+                val updated = stored.observation.copy(observedSampleCoverageMs = coverage)
+                journal.observe(updated)
+                updated.historySummary()
+            }
+        }.getOrElse { error ->
+            runCatching { logs.record("shot.coverage_recovery_pending", mapOf("type" to error.javaClass.simpleName)) }
+            entry
+        }
+    }
+    val legacyHistory: LegacyHistoryStore by lazy { LegacyHistoryStore(File(filesDir, "legacy_history.json")) }
+    internal val customCurvesResult by lazy {
+        runCatching {
+            val atomic = AtomicDocumentStorage(File(filesDir, "custom_curves_v1.json").toPath())
+            CustomCurveStore(object : CustomCurveStore.Storage {
+                override fun read(): String? = atomic.read()?.toString(Charsets.UTF_8)
+                override fun write(value: String) = atomic.write(value.toByteArray(Charsets.UTF_8))
+            })
+        }
+    }
+    internal val curveUsageResult by lazy {
+        runCatching {
+            val atomic = AtomicDocumentStorage(File(filesDir, "curve_usage_v1.tsv").toPath())
+            CurveUsageLedger(object : CurveUsageLedger.Storage {
+                override fun read(): String = atomic.read()?.toString(Charsets.UTF_8) ?: ""
+                override fun write(value: String) = atomic.write(value.toByteArray(Charsets.UTF_8))
+            })
+        }
+    }
+    internal val beanInventoryResult by lazy {
+        runCatching {
+            val atomic = AtomicDocumentStorage(File(filesDir, "bean_inventory_v1.bin").toPath())
+            io.openhoyi.bean.BeanInventory(object : io.openhoyi.bean.InventoryStorage {
+                override fun read(): ByteArray? = atomic.read()
+                override fun write(bytes: ByteArray) = atomic.write(bytes)
+            })
+        }
+    }
+    internal val beanPreparationResult by lazy {
+        runCatching {
+            val atomic = AtomicDocumentStorage(File(filesDir, "bean_preparation_v1.json").toPath())
+            BeanPreparation(object : BeanPreparation.Storage {
+                override fun read(): String? = atomic.read()?.toString(Charsets.UTF_8)
+                override fun write(value: String) = atomic.write(value.toByteArray(Charsets.UTF_8))
+            })
+        }
+    }
+    @Volatile private var journalObservationFailure: Throwable? = null
+    private val journalStoreResult by lazy {
+        runCatching {
+            val atomic = AtomicDocumentStorage(File(filesDir, "brew_journal_v1.json").toPath())
+            BrewJournal(object : BrewJournal.Storage {
+                override fun read(): String? = atomic.read()?.toString(Charsets.UTF_8)
+                override fun write(value: String) = atomic.write(value.toByteArray(Charsets.UTF_8))
+            }, timingEvidence = { readPersistedShotTimingEvidence(this) })
+        }
+    }
+    internal val journalResult: Result<BrewJournal>
+        get() = journalObservationFailure?.let { Result.failure(it) } ?: journalStoreResult
+    internal fun reconcileJournal(): Result<BrewJournal> = runCatching {
+        val journal = journalStoreResult.getOrThrow()
+        journal.reconcileRecent(history.entries.map { it.journalObservation() })
+        journalObservationFailure = null
+        recoverBeanAssociation(journal)
+        journal
+    }.onFailure { journalObservationFailure = it }
+    private fun recoverBeanAssociation(journal: BrewJournal) {
+        runCatching {
+            beanPreparationResult.getOrThrow().associatePending(journal, beanInventoryResult.getOrThrow())
+        }.onFailure { error ->
+            runCatching { logs.record("bean.journal_association_pending", mapOf("type" to error.javaClass.simpleName)) }
+        }
+    }
+
+    val legacyCurves: LegacyCurveStore by lazy { LegacyCurveStore(File(filesDir, "legacy_curves.json")) }
+    fun importLegacyHistory(uri: Uri) {
+        Thread({
+            val result = runCatching {
+                val input = contentResolver.openInputStream(uri) ?: error("No input stream")
+                legacyHistory.import(input)
+            }
+            logs.record(if (result.isSuccess) "legacy.import_finished" else "legacy.import_failed",
+                mapOf("result" to result.fold({ "${it.added} added, ${it.total} total" },
+                    { it.javaClass.simpleName })))
+            Handler(Looper.getMainLooper()).post {
+                val toast = Toast.makeText(this, result.fold(
+                    { getString(R.string.legacy_history_import_result, it.added.toString(), it.total.toString()) },
+                    { getString(R.string.legacy_import_error, it.message ?: it.javaClass.simpleName) }),
+                    Toast.LENGTH_LONG)
+                LegacyImportToastObservation.beforeShow(toast, "legacy-history-import")
+                toast.show()
+            }
+        }, "legacy-history-import").start()
+    }
+    fun export(uri: Uri, onResult: ((String, Boolean) -> Unit)? = null) {
+        logs.record("ui.export")
+        try {
+            logs.export({ contentResolver.openOutputStream(uri, "wt") ?: error("No output stream") }) { error ->
+                val message = if (error == null) "操作记录已导出" else "导出失败：${error.javaClass.simpleName}"
+                logs.record("export.finished", mapOf("message" to message))
+                Handler(Looper.getMainLooper()).post {
+                    // Keep diagnostic log text stable; resolve the UI text using current resources.
+                    val displayMessage = if (error == null) getString(R.string.export_trace_success)
+                        else getString(R.string.export_trace_failed, error.javaClass.simpleName)
+                    if(onResult==null)Toast.makeText(this, displayMessage, Toast.LENGTH_LONG).show()
+                    else onResult(displayMessage,error!=null)
+                }
+            }
+        } catch (error: RuntimeException) {
+            val displayMessage=getString(R.string.export_trace_not_started, error.javaClass.simpleName)
+            if(onResult==null)Toast.makeText(this, displayMessage, Toast.LENGTH_LONG).show()
+            else Handler(Looper.getMainLooper()).post {onResult(displayMessage,true)}
+        }
+    }
+    fun exportHistory(uri: Uri) {
+        val entries = history.entries
+        Thread({
+            val result = runCatching {
+                val stream = contentResolver.openOutputStream(uri, "wt") ?: error("No output stream")
+                ShotHistoryArchive.write(entries, samples::load, stream)
+            }
+            logs.record(if (result.isSuccess) "history.export_finished" else "history.export_failed",
+                mapOf("result" to result.fold({ "${it.records} records, ${it.sampleFiles} sample files, ${it.unavailable} unavailable" },
+                    { it.javaClass.simpleName })))
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(this, result.fold(
+                    { if (it.unavailable > 0) getString(R.string.export_history_partial,
+                        it.records.toString(), it.sampleFiles.toString(), it.unavailable.toString())
+                    else getString(R.string.export_history_success, it.records.toString(), it.sampleFiles.toString()) },
+                    { getString(R.string.export_history_failed, it.javaClass.simpleName) }), Toast.LENGTH_LONG).show()
+            }
+        }, "history-export").start()
+    }
+}
+
+/** Exact Mock identity only; formal and ordinary Mock processes keep their existing lifecycle. */
+internal fun aiOfflinePreviewProcess(mock: Boolean, packageName: String, processName: String?): Boolean =
+    mock && packageName == "io.openhoyi.mobile.mock" && processName == "$packageName:ai_offline_preview"
+
+internal fun aiMockOwnerInitializationAllowed(mock: Boolean, packageName: String, processName: String?): Boolean =
+    !mock || packageName.isNotBlank() && processName == packageName

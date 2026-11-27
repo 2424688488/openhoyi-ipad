@@ -1,0 +1,74 @@
+{
+  "sourceCommit": "52c95d48d266510f0ec228cf4e120ac7638d6950",
+  "scope": "Monotonic sample-age qualification for product control preflight and actual DeviceSession send/dispatch guards",
+  "local": {
+    "newNamedTests": 6,
+    "initialExpectedFailures": 5,
+    "fullTasks": 219,
+    "status": "success",
+    "independentReview": "no blocking findings",
+    "diffCheck": "success"
+  },
+  "tested": {
+    "negativeAndOverflowDomain": true,
+    "inclusive1500AndSettings180000Boundary": true,
+    "preheatCancelBlockPriority": true,
+    "coffeeAndScaleStartPreflight": true,
+    "zeroWeightModePreserved": true,
+    "authenticatedSyntheticSessionSleepAndCancelRejection": true,
+    "newValidIdleRestoresSendEligibility": true,
+    "queuedSleepRechecksBeforeDriverExecution": true
+  },
+  "cloudPending": {},
+  "boundaries": [
+    "Fake driver session tests, no physical BLE or hardware",
+    "Queued cancel guarded via shared function but not separately executed in new test",
+    "ExtractionPolicy machine elapsed age and ExtractionController frame/elapsed timers not migrated",
+    "Real hardware and registered Service lifecycle verification remains incomplete"
+  ],
+  "cloudVerified": {
+    "native": {
+      "run": 37380567798,
+      "status": "success",
+      "logsRead": true,
+      "protocolChecks": 39823,
+      "capturedNotifications": 32856,
+      "sessionNamedChecks": 92,
+      "variantStrings": 7113,
+      "literalRoundTrips": 6,
+      "releaseConfigCases": 12
+    },
+    "mockUpgrade": {
+      "run": 37380567716,
+      "status": "success",
+      "seedRead": true,
+      "verifyRead": true,
+      "resultRead": true,
+      "scope": "Same current source/schema Mock 1->2; not Alpha or historical schema migration"
+    },
+    "mockLifecycle": {
+      "run": 37380567825,
+      "status": "success",
+      "artifactsRead": true,
+      "fixtures": 18,
+      "entries": 108,
+      "availabilityChecks": 18,
+      "lazyShotRead": true,
+      "busyAcknowledgements": 12,
+      "busyEntries": 69,
+      "audioMarkers": 5,
+      "languageMarkers": 8,
+      "pageProfiles": {
+        "compact": 80,
+        "wideFont": 80
+      }
+    }
+  },
+  "cloudStatusOnly": {
+    "mockUi": {
+      "run": 37380567847,
+      "status": "success",
+      "visualArtifactsReviewed": false
+    }
+  }
+}

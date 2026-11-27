@@ -1,0 +1,177 @@
+package io.openhoyi.mobile
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.Toast
+
+class CurveShareActivity : ThemedActivity() {
+    companion object { const val CURVE_ID = "curveId"; private const val EXPORT = 61 }
+    private var document: CustomCurveDocument? = null
+    private var exportedUri: Uri? = null
+    private lateinit var shareFile: Button
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val style = TaskProductVisualStyle(this)
+        val body = style.page(this, getString(R.string.profiles_share_title), getString(R.string.profiles_text_hint))
+        // One page-level 8dp gap, not the legacy header's 12dp plus another 8dp.
+        ((body.tag as BeanPageRegions).header.layoutParams as LinearLayout.LayoutParams).bottomMargin = style.dp(8)
+        val doc = runCatching {
+            savedInstanceState?.getString("document")?.let(CustomCurveDocument::decode)
+                ?: profileDocument(intent.getStringExtra(CURVE_ID))
+        }.getOrNull()
+        if (doc == null) { HoyiUi.label(this, body, getString(R.string.profiles_missing), 17); return }
+        document = doc
+        exportedUri = savedInstanceState?.getString("exportedUri")?.let(Uri::parse)
+        val workspace = TaskWorkspaceLayout(this, supportingWidthFraction = .38f, supportingMaxWidthDp = 440, boundedSecondaryViewport = true, unifiedPortrait = true).apply {
+            fillSecondaryViewport = true
+            listOf(primaryBody, secondaryBody).forEach { pane ->
+                pane.setPadding(style.dp(16), style.dp(16), style.dp(16), style.dp(16))
+                pane.background = style.shape(style.surface, true, 16)
+            }
+        }
+        body.addView(workspace, LinearLayout.LayoutParams(-1, 0, 1f))
+        sharePreview(workspace, doc)
+        val actions = workspace.secondaryBody.apply { tag = "product/share/actions" }
+        style.add(actions, style.text(getString(R.string.profiles_share_methods), TaskProductVisualStyle.section))
+        val json = doc.encode()
+        style.action(actions, getString(R.string.profiles_share_text), "product/share/text", primary = true, top = 16) {
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, json), getString(R.string.profiles_share_title)))
+        }
+        style.action(actions, getString(R.string.profiles_copy), "product/share/copy", outline = true) {
+            (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(getString(R.string.profiles_json), json))
+            Toast.makeText(this, R.string.profiles_copied, Toast.LENGTH_SHORT).show()
+        }
+        style.divider(actions)
+        style.action(actions, getString(R.string.profiles_export_file), "product/share/export", top = 0) {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/json")
+                .putExtra(Intent.EXTRA_TITLE, "openhoyi-${doc.id}.json"), EXPORT)
+        }
+        shareFile = style.action(actions, getString(R.string.profiles_share_file), "product/share/file", primary = true) {
+            exportedUri?.let { uri ->
+                startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("application/json").putExtra(Intent.EXTRA_STREAM, uri)
+                    .apply { clipData = ClipData.newUri(contentResolver, getString(R.string.profiles_json), uri) }
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), getString(R.string.profiles_share_title)))
+            }
+        }.apply { isEnabled = exportedUri != null }
+        listOf("text" to "share", "copy" to "copy", "export" to "export", "file" to "share").forEach { (id, glyph) ->
+            HomeVisualIcon.buttonIcon(actions.findViewWithTag<Button>("product/share/$id"), glyph)
+        }
+        style.add(actions, style.text(getString(R.string.profiles_export_first), TaskProductVisualStyle.auxiliary, secondary = true), 8)
+        val support = style.column("product/share/support")
+        style.add(support, style.text(profileExecutionSummary(doc), TaskProductVisualStyle.auxiliary,
+            "product/share/compatibility", true), 16)
+        style.action(support, getString(R.string.ui_full_details), "product/share/details") {
+            beanDetails(doc.name, profileSummary(doc) + "\n\n" + doc.encode())
+        }
+        if(!workspace.portraitScroll) support.addView(android.view.View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        style.add(support, style.text(getString(R.string.profiles_text_hint), TaskProductVisualStyle.auxiliary,
+            "product/share/privacy", true), 16)
+        if(workspace.portraitScroll) actions.addView(support,LinearLayout.LayoutParams(-1,-2))
+        else actions.addView(android.widget.ScrollView(this).apply {
+            tag = "product/share/support-scroll"; isFillViewport = true; addView(support)
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
+
+    }
+    @Deprecated("Platform activity results")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != EXPORT || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        val json = document?.encode() ?: return
+        Thread({
+            val result = runCatching {
+                val output = contentResolver.openOutputStream(uri) ?: error("No document output")
+                output.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (result.isSuccess) { exportedUri = uri; shareFile.isEnabled = true }
+                Toast.makeText(this, if (result.isSuccess) R.string.profiles_export_success else R.string.profiles_export_failed, Toast.LENGTH_LONG).show()
+            }
+        }, "curve-document-export").start()
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        document?.let { outState.putString("document", it.encode()) }
+        outState.putString("exportedUri", exportedUri?.toString())
+    }
+}
+
+internal fun ThemedActivity.profileStore(body: LinearLayout): CustomCurveStore? = (application as MobileApplication).customCurvesResult.getOrNull().also {
+    if (it == null) HoyiUi.label(this, HoyiUi.card(this, body), getString(R.string.profiles_unavailable), 17, true)
+}
+internal fun ThemedActivity.profileDocument(id: String?): CustomCurveDocument? {
+    if (id == null) return null
+    val app = application as MobileApplication
+    if (id.startsWith("draft-")) return app.customCurvesResult.getOrThrow().find(id)
+    return app.curves.find(id)?.let { CustomCurveDocument.fromLibraryItem(it) }
+}
+internal fun ThemedActivity.profileSummary(doc: CustomCurveDocument): String = buildString {
+    val preview = CurveStageParameters.preview(doc)
+    append(getString(R.string.profiles_summary, doc.temperatureC, CurveDraftNumber.format(doc.targetHundredthsGram, 2), doc.stages.size))
+    if (doc.totalWaterLimitMl != null || preview.renderable)
+        append('\n').append(profileWaterLimitSummary(doc))
+    doc.stages.forEachIndexed { index, stage ->
+        append('\n')
+        append(when (preview.stages[index].unit) {
+            CurveStageParameters.Unit.PRESSURE_BAR -> getString(R.string.profiles_stage_pressure_summary, index + 1,
+                CurveDraftNumber.format(stage.target, 1), CurveDraftNumber.format(stage.waterTenthsMl, 1))
+            CurveStageParameters.Unit.FLOW_ML_PER_SECOND -> getString(R.string.flow_curve_stage_flow_summary, index + 1,
+                CurveDraftNumber.format(stage.target, 1), CurveDraftNumber.format(stage.waterTenthsMl, 1))
+            CurveStageParameters.Unit.RAW_UNKNOWN -> getString(R.string.profiles_stage_raw_summary, index + 1,
+                stage.target, CurveDraftNumber.format(stage.waterTenthsMl, 1))
+        })
+    }
+    profileConfigurationSummary(doc)?.let { append('\n').append(it) }
+}
+internal fun ThemedActivity.profileWaterLimitSummary(doc: CustomCurveDocument): String = doc.totalWaterLimitMl?.let {
+    getString(R.string.curve_plan_total_limit, it)
+} ?: getString(R.string.profiles_total_water_limit_auto, CurveDraftNumber.format(doc.assignedWaterTenthsMl, 1))
+
+internal fun ThemedActivity.profileCard(body: LinearLayout, doc: CustomCurveDocument) {
+    val card = HoyiUi.card(this, body)
+    card.setPadding(HoyiUi.dp(this, 10), HoyiUi.dp(this, 8), HoyiUi.dp(this, 10), HoyiUi.dp(this, 8))
+    card.layoutParams = LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = HoyiUi.dp(this@profileCard, 6) }
+    val workspace = TaskWorkspaceLayout(this)
+    card.addView(workspace, LinearLayout.LayoutParams(-1, 0, 1f))
+    workspace.onPrimarySpaceAvailable = { _, budget -> minOf(budget, HoyiUi.dp(this, 240)) }
+    val primary = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    workspace.primaryBody.addView(android.widget.ScrollView(this).apply {
+        tag = "profile-preview-scroll"
+        addView(primary, android.widget.FrameLayout.LayoutParams(-1, -2))
+    }, LinearLayout.LayoutParams(-1, -1))
+    val support = workspace.secondaryBody
+    HoyiUi.label(this, primary, doc.name, 20, true).apply {
+        maxLines = Int.MAX_VALUE; ellipsize = null
+        tag = "full-text-details"
+    }
+    HoyiUi.label(this, primary, profileExecutionSummary(doc), 14, true)
+    val controlPreview = CurveStageParameters.preview(doc)
+    if (controlPreview.renderable) {
+        primary.addView(CurveStageView(this).apply {
+            preview = controlPreview
+            targets = if (controlPreview.hasFlow) emptyList() else doc.stages.map { it.target }
+        }, LinearLayout.LayoutParams(-1, HoyiUi.dp(this, 160)))
+        HoyiUi.label(this, primary, profileStageCaption(doc), 14, muted = true)
+    } else {
+        HoyiUi.label(this, primary, getString(R.string.flow_curve_missing_modes), 15, muted = true)
+    }
+    HoyiUi.label(this, support, profileSummary(doc), 15)
+    HoyiUi.button(this, support, getString(R.string.ui_full_details)) { beanDetails(doc.name, profileSummary(doc) + "\n\n" + doc.encode()) }
+}
+
+internal fun ThemedActivity.profilePreviewDialog(doc: CustomCurveDocument) {
+    val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; minimumHeight = (resources.displayMetrics.heightPixels * 0.55f).toInt() }
+    profileCard(content, doc)
+    val dialog = android.app.AlertDialog.Builder(this).setTitle(R.string.profiles_preview).setView(content)
+        .setPositiveButton(android.R.string.ok, null).create()
+    dialog.setOnShowListener {
+        dialog.window?.setLayout((resources.displayMetrics.widthPixels * 0.94f).toInt(), (resources.displayMetrics.heightPixels * 0.78f).toInt())
+    }
+    beanShowDialog(dialog)
+}

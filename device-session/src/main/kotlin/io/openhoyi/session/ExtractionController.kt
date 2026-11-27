@@ -1,0 +1,312 @@
+package io.openhoyi.session
+
+import io.openhoyi.protocol.ScaleObservation
+import io.openhoyi.protocol.ScaleCapabilities
+import io.openhoyi.protocol.StartParameters
+import io.openhoyi.protocol.CoffeeCommands
+import io.openhoyi.protocol.HoyiMessage
+import io.openhoyi.protocol.ExtractionTelemetry
+import io.openhoyi.protocol.IdleTelemetry
+
+interface CoffeeControl {
+    val ready:Boolean
+    fun prepareStart(parameters:StartParameters):Boolean
+    fun startConditionsValid(parameters:StartParameters):Boolean
+    fun start(parameters:StartParameters,done:(OperationResult)->Unit)=start(parameters,{true},done)
+    /** Asynchronous implementations must evaluate this predicate at actual transport dispatch. */
+    fun start(parameters:StartParameters,beforeDispatch:()->Boolean,done:(OperationResult)->Unit)
+    fun stop(done:(OperationResult)->Unit)
+}
+interface ScaleControl {
+    val ready:Boolean
+    val startAllowed:Boolean
+    // Missing evidence never grants tare, target control, or automatic tare.
+    val capabilities:ScaleCapabilities get()=ScaleCapabilities(weight=false)
+    fun tare(beforeDispatch:()->Boolean,done:(OperationResult)->Unit)
+}
+class CoffeeSessionControl(private val session:DeviceSession):CoffeeControl {
+    init{require(session.role==DeviceRole.COFFEE)}
+    private data class StopOwner(val address:String,val slot:Int)
+    private var stopOwner:StopOwner?=null
+    private var approvedStart:CoffeeStartContext?=null
+    private var observationOwner:CoffeeStartContext?=null
+    val shotStartObservation get()=observationOwner?.let(session::shotStartObservation)
+    var startAddress:String?=null;private set
+    override fun prepareStart(parameters:StartParameters):Boolean {
+        approvedStart=session.captureStartContext(parameters)
+        approvedStart?.let { startAddress=it.address; observationOwner=null }
+        return approvedStart!=null
+    }
+    override fun startConditionsValid(parameters:StartParameters):Boolean =
+        approvedStart?.let { session.startConditionsValid(parameters,it) } == true
+    override val ready get()=session.state==DeviceState.READY
+    override fun start(parameters:StartParameters,beforeDispatch:()->Boolean,done:(OperationResult)->Unit){
+        val context=approvedStart
+        approvedStart=null
+        if(context==null || !session.startConditionsValid(parameters,context) || context.address==null) {
+            done(OperationResult.Failed("start context not prepared or no longer valid"));return
+        }
+        stopOwner=StopOwner(context.address,parameters.slot)
+        observationOwner=context
+        session.startExtraction(parameters,context,beforeDispatch,done)
+    }
+    override fun stop(done:(OperationResult)->Unit) {
+        val owner=stopOwner
+        if(owner==null) {done(OperationResult.Failed("no submitted start owns this stop"));return}
+        session.stopExtraction(owner.slot,owner.address,done)
+    }
+}
+class ScaleSessionControl(private val session:DeviceSession,private val tareState:StandaloneTare,
+    private val sampleSerial:()->Long):ScaleControl {
+    override val capabilities get()=session.scaleCapabilities
+    override val startAllowed get()=!tareState.unresolved
+    init{require(session.role==DeviceRole.BOOKOO)}
+    override val ready get()=session.state==DeviceState.READY && capabilities.weight
+    override fun tare(beforeDispatch:()->Boolean,done:(OperationResult)->Unit) {
+        if(!ready || !capabilities.tare){done(OperationResult.Failed("scale not ready or tare unavailable"));return}
+        val token=tareState.begin()
+        if(token==null){done(OperationResult.Failed("tare already pending"));return}
+        session.tare(beforeDispatch) { result->
+            tareState.written(token,result,sampleSerial())
+            done(result)
+        }
+    }
+}
+enum class ExtractionState { IDLE, STARTING, RUNNING, STOP_REQUESTED, ENDED_OBSERVED, OUTCOME_UNKNOWN }
+private const val STOP_CONFIRMATION_TIMEOUT_MS=5_000L
+/** Caller forwards fresh decoded weights and explicit machine-state observations; no Activity timers. */
+class ExtractionController(private val coffee:CoffeeControl,private val scale:ScaleControl,private val clock:()->Long,
+    private val observationSerial:()->Long?) {
+    constructor(coffee:CoffeeControl,scale:ScaleControl,clock:()->Long):this(coffee,scale,clock,{null})
+    var state=ExtractionState.IDLE
+        private set(value) {
+            if (value == ExtractionState.OUTCOME_UNKNOWN) displayOutcomeWasUnknown = true
+            field = value
+        }
+    /** Per-shot display evidence: a later idle can settle the machine, not undo uncertainty. */
+    var displayOutcomeWasUnknown = false
+        private set
+    var stopReason:StopReason?=null;private set
+    private val policy=ExtractionPolicy()
+    private var serial=0L
+    /** Display evidence only: never a dispatch permit, compensation, or physical cup-presence proof. */
+    data class DisplayTareBaseline(val shotSerial:Long,val baselineHundredthsGram:Int,val confirmedAtMs:Long)
+    val displayShotSerial:Long get()=serial
+    private var confirmedDisplayBaseline:DisplayTareBaseline?=null
+    private var displayStartSucceeded=false
+    val displayTareBaseline:DisplayTareBaseline? get()=confirmedDisplayBaseline?.takeIf {
+        displayStartSucceeded && state in setOf(ExtractionState.RUNNING,ExtractionState.STOP_REQUESTED,ExtractionState.ENDED_OBSERVED)
+    }
+    private fun clearDisplayBaseline(){confirmedDisplayBaseline=null;displayStartSucceeded=false}
+    private var started=0L
+    private var latest:WeightReading?=null
+    private var lastActiveFrame:Long?=null
+    private var startNotSubmitted=false
+    private var stopWrittenAt:Long?=null
+    private var stopAttempt=0L
+    private var stopIdleSince:Long?=null
+    private var lastStopIdleAt:Long?=null
+    private fun clearStopIdleEvidence(){stopIdleSince=null;lastStopIdleAt=null}
+    private var target=0
+    private var postStartTareSent=false
+    private data class PendingStart(val parameters:StartParameters,val target:Int,val compensation:Int,val deadline:Long,val beforeDispatch:()->Boolean)
+    private var pendingStart:PendingStart?=null
+    private var preflightTareWrittenAt:Long?=null
+    private var preflightTareWrittenSerial:Long?=null
+    private var lastObservationSerial:Long?=null
+    val preparingScale:Boolean get()=pendingStart!=null
+    fun start(parameters:StartParameters,targetHundredthsGram:Int,compensationHundredthsGram:Int):Boolean =
+        start(parameters,targetHundredthsGram,compensationHundredthsGram,{true})
+    fun start(parameters:StartParameters,targetHundredthsGram:Int,compensationHundredthsGram:Int,
+              beforeDispatch:()->Boolean):Boolean {
+        if(!permitted(beforeDispatch))return false
+        if(state!=ExtractionState.IDLE&&state!=ExtractionState.ENDED_OBSERVED)return false
+        if(runCatching { CoffeeCommands.start(parameters) }.isFailure)return false
+        if(targetHundredthsGram !in 0..600_000 || compensationHundredthsGram !in -10_000..10_000 || (targetHundredthsGram>0 && compensationHundredthsGram>=targetHundredthsGram))return false
+        val now=clock();val sample=latest
+        if(!coffee.ready || !scale.startAllowed)return false
+        if(targetHundredthsGram>0&&(!scale.capabilities.supportsTargetWeight || !scale.capabilities.tare || !scale.ready||sample==null||!ScaleReadingPolicy.isFresh(sample.hundredthsGram,sample.receivedAtMs,now)))return false
+        if(!coffee.prepareStart(parameters))return false
+        val id=++serial
+        displayOutcomeWasUnknown = false
+        clearDisplayBaseline()
+        clearStopIdleEvidence()
+        started=now;lastActiveFrame=null;startNotSubmitted=false;stopWrittenAt=null;target=targetHundredthsGram;postStartTareSent=false;stopReason=null
+        state=ExtractionState.STARTING
+        if(targetHundredthsGram>0){
+            pendingStart=PendingStart(parameters,targetHundredthsGram,compensationHundredthsGram,now+5000,beforeDispatch)
+            preflightTareWrittenAt=null;preflightTareWrittenSerial=null
+            scale.tare({permitted(beforeDispatch) && id==serial && state==ExtractionState.STARTING && lastActiveFrame==null &&
+                pendingStart?.let { clock()<it.deadline }==true && coffee.ready &&
+                coffee.startConditionsValid(parameters)}) { result ->
+                if(id!=serial||state!=ExtractionState.STARTING||pendingStart==null)return@tare
+                if(result is OperationResult.Success) {
+                    preflightTareWrittenAt=clock()
+                    preflightTareWrittenSerial=observationSerial()
+                }
+                else abortPreflight(StopReason.TARE_UNCONFIRMED)
+            }
+        }else beginMachineStart(id,parameters,targetHundredthsGram,compensationHundredthsGram,now,null,beforeDispatch)
+        return true
+    }
+    private fun beginMachineStart(id:Long,parameters:StartParameters,target:Int,compensation:Int,
+                                  atMs:Long,baseline:WeightReading?,beforeDispatch:()->Boolean){
+        if(id!=serial||state!=ExtractionState.STARTING)return
+        if(!coffee.ready){abortPreflight(StopReason.SCALE_UNAVAILABLE);return}
+        if(!permitted(beforeDispatch) || !coffee.startConditionsValid(parameters)) {
+            abortPreflight(StopReason.START_CONDITIONS_CHANGED);return
+        }
+        pendingStart=null;preflightTareWrittenAt=null;preflightTareWrittenSerial=null
+        policy.begin(id,target,compensation,atMs)
+        baseline?.let { policy.confirmTare(id,it.hundredthsGram,it.receivedAtMs) }
+        baseline?.let { confirmedDisplayBaseline=DisplayTareBaseline(id,it.hundredthsGram,it.receivedAtMs) }
+        started=atMs
+        coffee.start(parameters,{
+            val sample=latest
+            permitted(beforeDispatch) && id==serial && state==ExtractionState.STARTING && lastActiveFrame==null && coffee.ready && scale.startAllowed &&
+                (target==0 || (scale.capabilities.supportsTargetWeight && scale.capabilities.tare && scale.ready && sample!=null &&
+                    ScaleReadingPolicy.isFresh(sample.hundredthsGram,sample.receivedAtMs,clock())))
+        }){result ->
+            if(id!=serial)return@start
+            if(result is OperationResult.Success)displayStartSucceeded=true else clearDisplayBaseline()
+            if(state==ExtractionState.STOP_REQUESTED){
+                if(result is OperationResult.Cancelled)startNotSubmitted=true
+                return@start
+            }
+            if(state!=ExtractionState.STARTING)return@start
+            state=when(result){is OperationResult.Success->ExtractionState.RUNNING;is OperationResult.Failed,is OperationResult.Cancelled->{policy.end(id);ExtractionState.IDLE};is OperationResult.Unknown->ExtractionState.OUTCOME_UNKNOWN}
+        }
+    }
+    private fun permitted(predicate:()->Boolean):Boolean=runCatching(predicate).getOrDefault(false)
+    private fun abortPreflight(reason:StopReason){
+        if(state!=ExtractionState.STARTING)return
+        clearDisplayBaseline()
+        pendingStart=null;preflightTareWrittenAt=null;preflightTareWrittenSerial=null;stopReason=reason;state=ExtractionState.IDLE
+    }
+    /** Generic live input; offline decode evidence is never an extraction observation. */
+    fun weight(observation:ScaleObservation) {
+        if(!observation.eligibleForTargetWeight)return
+        weight(WeightReading(observation.hundredthsGram,observation.receivedAtMs))
+    }
+    fun weight(reading:WeightReading) {
+        val now=clock()
+        if(!scale.ready||!ScaleReadingPolicy.isFresh(reading.hundredthsGram,reading.receivedAtMs,now))return
+        val sampleSerial=observationSerial()
+        val previousSerial=lastObservationSerial
+        // A host sequence can prove arrival after the successful tare callback even when
+        // both events share a millisecond. It never makes old timestamps or old sequences fresh.
+        if(sampleSerial!=null) {
+            if(previousSerial!=null && sampleSerial<=previousSerial)return
+            lastObservationSerial=sampleSerial
+        }
+        val preparing=pendingStart
+        val written=preflightTareWrittenAt
+        val writtenSerial=preflightTareWrittenSerial
+        val orderedPreflightZero=state==ExtractionState.STARTING && preparing!=null && written!=null &&
+            writtenSerial!=null && sampleSerial!=null && sampleSerial>writtenSerial &&
+            reading.receivedAtMs>=written && (latest==null || reading.receivedAtMs>=latest!!.receivedAtMs) &&
+            kotlin.math.abs(reading.hundredthsGram)<=50
+        if(!orderedPreflightZero && latest!=null&&reading.receivedAtMs<=latest!!.receivedAtMs)return
+        latest=reading
+        if(state==ExtractionState.STARTING && preparing!=null && now>=preparing.deadline) {
+            abortPreflight(StopReason.TARE_UNCONFIRMED);return
+        }
+        if(state==ExtractionState.STARTING&&preparing!=null&&written!=null&&
+            (reading.receivedAtMs>written || orderedPreflightZero)&&kotlin.math.abs(reading.hundredthsGram)<=50){
+            beginMachineStart(serial,preparing.parameters,preparing.target,preparing.compensation,reading.receivedAtMs,reading,preparing.beforeDispatch)
+            return
+        }
+        if(state!=ExtractionState.RUNNING)return
+        policy.sample(serial,reading,now)?.let{requestStop(it)}
+    }
+    fun tick() {
+        if(!coffee.ready)clearStopIdleEvidence()
+        if(state !in listOf(ExtractionState.STARTING,ExtractionState.RUNNING,ExtractionState.STOP_REQUESTED))return
+        val preparing=pendingStart
+        if(preparing!=null){
+            if(!permitted(preparing.beforeDispatch))abortPreflight(StopReason.START_CONDITIONS_CHANGED)
+            else if(!coffee.ready||!scale.ready)abortPreflight(StopReason.SCALE_UNAVAILABLE)
+            else if(clock()>=preparing.deadline)abortPreflight(StopReason.TARE_UNCONFIRMED)
+            return
+        }
+        if(!coffee.ready){clearDisplayBaseline();state=ExtractionState.OUTCOME_UNKNOWN;return}
+        if(state==ExtractionState.STOP_REQUESTED){
+            stopWrittenAt?.let { if(clock()-it>=STOP_CONFIRMATION_TIMEOUT_MS){clearDisplayBaseline();state=ExtractionState.OUTCOME_UNKNOWN} }
+            return
+        }
+        if(state!=ExtractionState.RUNNING)return
+        val now=clock()
+        // Flow-only profiles retain the observed legacy tare timing; weight-target profiles
+        // complete tare before any machine start frame is sent.
+        if(target==0&&!postStartTareSent&&scale.capabilities.tare&&scale.capabilities.automaticTare&&scale.ready&&now-started>=1500){
+            postStartTareSent=true
+            val tareShot=serial
+            scale.tare({tareShot==serial && state==ExtractionState.RUNNING && coffee.ready}) { }
+        }
+        if(target>0&&!scale.ready){requestStop(StopReason.SCALE_UNAVAILABLE);return}
+        policy.checkHealth(serial,now)?.let{requestStop(it)}
+    }
+    fun manualStop(){
+        if(pendingStart!=null){abortPreflight(StopReason.MANUAL);return}
+        if(state==ExtractionState.OUTCOME_UNKNOWN&&coffee.ready)requestStop(StopReason.MANUAL,true)
+        else if(state==ExtractionState.RUNNING||state==ExtractionState.STARTING)policy.manualStop(serial)?.let{requestStop(it)}
+    }
+    private fun requestStop(reason:StopReason,explicitRetry:Boolean=false){
+        if(state==ExtractionState.STOP_REQUESTED||(state==ExtractionState.OUTCOME_UNKNOWN&&!explicitRetry))return
+        clearStopIdleEvidence()
+        stopReason=reason;stopWrittenAt=null;state=ExtractionState.STOP_REQUESTED
+        val id=serial
+        val attempt=++stopAttempt
+        coffee.stop { result->
+            if(id==serial&&attempt==stopAttempt&&state==ExtractionState.STOP_REQUESTED){
+                if(result is OperationResult.Success){clearStopIdleEvidence();stopWrittenAt=clock()}
+                else {clearDisplayBaseline();state=ExtractionState.OUTCOME_UNKNOWN}
+            }
+        }
+    }
+    private fun observeManualStopIdle(receivedAtMs:Long):Boolean {
+        val written=stopWrittenAt ?: return false
+        if(state !in listOf(ExtractionState.STOP_REQUESTED,ExtractionState.OUTCOME_UNKNOWN) ||
+            stopReason!=StopReason.MANUAL || receivedAtMs<=written) return false
+        val previous=lastStopIdleAt
+        if(previous!=null && receivedAtMs<=previous)return false
+        if(previous==null || receivedAtMs-previous>1500)stopIdleSince=receivedAtMs
+        lastStopIdleAt=receivedAtMs
+        return receivedAtMs-(stopIdleSince ?: receivedAtMs)>2800
+    }
+    /** Timestamp qualification shared with display evidence; this cannot authorize control. */
+    fun acceptsDisplayFrameTime(receivedAtMs: Long): Boolean {
+        val now = clock()
+        return receivedAtMs >= started && receivedAtMs <= now && now - receivedAtMs <= 1500
+    }
+
+    fun machineFrame(frame:HoyiMessage,receivedAtMs:Long) {
+        if(!coffee.ready){clearStopIdleEvidence();return}
+        if(!acceptsDisplayFrameTime(receivedAtMs))return
+        if(frame is ExtractionTelemetry){
+            clearStopIdleEvidence()
+            policy.observeMachineElapsed(serial,frame.elapsedSeconds,receivedAtMs)
+            // Freshness alone does not establish ordering: delayed activity must not
+            // move the idle-completion boundary earlier than newer observed activity.
+            if(frame.valveOpen)lastActiveFrame=maxOf(lastActiveFrame ?: receivedAtMs,receivedAtMs)
+        }
+        val active=lastActiveFrame
+        val stoppedUnsentStart=active==null&&startNotSubmitted&&stopWrittenAt?.let{receivedAtMs>it}==true
+        val recoveredManualStop=frame is IdleTelemetry && active==null && !startNotSubmitted &&
+            observeManualStopIdle(receivedAtMs)
+        if(frame is IdleTelemetry && ((active!=null && receivedAtMs-active>2800)||stoppedUnsentStart||recoveredManualStop))machineIdle()
+    }
+    /** Only for a host with independent, fresh machine-idle evidence; never silence/timeout. */
+    fun machineIdle(){
+        if(state in listOf(ExtractionState.RUNNING,ExtractionState.STOP_REQUESTED,ExtractionState.OUTCOME_UNKNOWN)){
+            clearStopIdleEvidence()
+            policy.end(serial);state=ExtractionState.ENDED_OBSERVED
+        }
+    }
+    fun scaleDisconnected(){
+        clearDisplayBaseline()
+        latest=null
+        if(pendingStart!=null)abortPreflight(StopReason.SCALE_UNAVAILABLE)
+        else if(target>0&&state==ExtractionState.RUNNING)requestStop(StopReason.SCALE_UNAVAILABLE)
+    }
+}

@@ -1,0 +1,70 @@
+package io.openhoyi.session
+
+import kotlin.math.abs
+
+/** Shared tare outcome; a GATT write is not evidence that the scale has zeroed. */
+class StandaloneTare(private val storage:Storage=VolatileStorage(),private val clock: () -> Long) {
+    interface Storage { fun read():Boolean; fun write(pending:Boolean):Boolean }
+    private class VolatileStorage:Storage {
+        private var pending=false
+        override fun read()=pending
+        override fun write(pending:Boolean):Boolean { this.pending=pending;return true }
+    }
+    enum class State { IDLE, WRITING, WAITING_ZERO, CONFIRMED, FAILED, UNKNOWN }
+    var state = if(runCatching(storage::read).getOrDefault(true))State.UNKNOWN else State.IDLE
+        private set
+    val unresolved: Boolean get() = state in setOf(State.WRITING, State.WAITING_ZERO, State.UNKNOWN)
+    private var priorUnknown = false
+    private var serial = 0L
+    val generation: Long get() = serial
+    private var writtenAt = 0L
+    private var writtenAfterSample = 0L
+    private var deadline: Long? = null
+
+    fun begin(): Long? {
+        if (state == State.WRITING || state == State.WAITING_ZERO) return null
+        deadline = null
+        priorUnknown = state == State.UNKNOWN
+        // Persist before obtaining a token: no request may enter the queue without this record.
+        if(!persist(true)) { state=State.UNKNOWN;return null }
+        state = State.WRITING
+        return ++serial
+    }
+
+    fun written(token: Long, result: OperationResult, sampleSerial: Long): Boolean {
+        if (token != serial || state != State.WRITING) return false
+        state = when (result) {
+            is OperationResult.Success -> {
+                writtenAfterSample = sampleSerial
+                writtenAt = clock()
+                deadline = writtenAt + 5000L
+                State.WAITING_ZERO
+            }
+            is OperationResult.Failed, is OperationResult.Cancelled -> if (priorUnknown || !persist(false)) State.UNKNOWN else State.FAILED
+            is OperationResult.Unknown -> State.UNKNOWN
+        }
+        return true
+    }
+
+    fun sample(sampleSerial: Long, hundredthsGram: Int, capturedAtMs: Long? = null) {
+        tick()
+        if (state != State.WAITING_ZERO || sampleSerial <= writtenAfterSample) return
+        writtenAfterSample = sampleSerial
+        if (capturedAtMs != null && (capturedAtMs <= writtenAt || !TelemetryFreshness.isFresh(capturedAtMs, clock()))) return
+        if (abs(hundredthsGram.toLong()) <= 50) state = if(persist(false))State.CONFIRMED else State.UNKNOWN
+    }
+
+    private fun persist(pending:Boolean)=runCatching { storage.write(pending) }.getOrDefault(false)
+
+    fun tick() {
+        if (state == State.WAITING_ZERO && deadline?.let { clock() >= it } == true) state = State.UNKNOWN
+    }
+
+    fun timeout(token: Long) {
+        if (token == serial && state == State.WAITING_ZERO) state = State.UNKNOWN
+    }
+
+    fun disconnected() {
+        if (state == State.WRITING || state == State.WAITING_ZERO) state = State.UNKNOWN
+    }
+}

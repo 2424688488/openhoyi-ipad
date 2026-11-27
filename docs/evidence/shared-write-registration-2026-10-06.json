@@ -1,0 +1,69 @@
+{
+  "sourceCommit": "e73ffffc680f4dad3bc27f2b2896e7be56c60f7d",
+  "scope": "Five machine write registration paths; no Android, transport, automatic retry or frame changes in shared coordinator",
+  "local": {
+    "parameterizedTests": 20,
+    "stubExpectedFailures": 18,
+    "finalTasks": 219,
+    "finalBuild": "success",
+    "independentReview": "no blocking findings after repair",
+    "prefixAndBaselineComparison": "unchanged",
+    "diffCheck": "success"
+  },
+  "preservedPolicy": {
+    "order": "tracker begin -> synchronous intent arm -> Registered token -> host send",
+    "busyStorageWrites": 0,
+    "existingRecordOverwritten": false,
+    "recordFailureStates": "SETTING/CUP_RESET/SLEEP_SCHEDULE/SLEEP_NOW FAILED; BREW_WAIT consumed IDLE",
+    "mockPreheatFlow": "unchanged"
+  },
+  "repair": {
+    "initialBuild": "compile failure; not committed",
+    "cause": "Broad begin string replacement matched Mock before real preheat branch",
+    "resolution": "Restore entire prepareBrew then anchor after real coffeeAddress; final complete build and review passed"
+  },
+  "cloudPending": {},
+  "boundaries": [
+    "Shared registration tests and Service wiring verified locally; native, isolated Mock lifecycle and same-source Mock upgrade verified",
+    "Actual Service prewrite persistence failure fixture added in following change; runtime evidence still pending",
+    "Registration only; full request/result coordination not migrated",
+    "No real hardware or BLE verification"
+  ],
+  "cloudVerified": {
+    "native": {
+      "run": 37382479655,
+      "result": "success",
+      "actualLogRead": true,
+      "protocolChecks": 39823,
+      "capturedNotifications": 32856,
+      "namedSessionScenarios": 92
+    },
+    "mockUpgrade": {
+      "run": 37382479606,
+      "result": "success",
+      "actualArtifactRead": true,
+      "seed": true,
+      "verify": true,
+      "scope": "same-source/schema Mock 1->2 on qemu; not real Alpha or historical migrations"
+    },
+    "mockLifecycle": {
+      "run": 37382479688,
+      "result": "success",
+      "actualArtifactRead": true,
+      "recoveryFixtures": 18,
+      "blockedEntries": 108,
+      "busyBlockedEntries": 69,
+      "languages": 8,
+      "audioMarkers": 5,
+      "pageProfiles": {
+        "compact": 80,
+        "wideFont": 80
+      }
+    }
+  },
+  "cloudUiStatusOnly": {
+    "run": 37382479607,
+    "result": "success",
+    "visualReview": false
+  }
+}

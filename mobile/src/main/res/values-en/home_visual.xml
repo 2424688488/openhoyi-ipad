@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_machine_title">Machine</string>
+    <string name="home_target_label">Target</string>
+    <string name="home_boiler_target_decrease">Decrease %1$s target temperature by 1 degree</string>
+    <string name="home_boiler_target_increase">Increase %1$s target temperature by 1 degree</string>
+    <string name="home_slot_unconfigured">Unassigned</string>
+    <string name="home_visual_details">Preparation details</string>
+    <string name="home_visual_show_details">View preparation details ›</string>
+    <string name="home_visual_change">Change</string>
+    <string name="home_visual_edit">Edit</string>
+    <string name="home_visual_pressure_mode">Pressure mode</string>
+    <string name="home_visual_flow_mode">Flow mode (raw)</string>
+    <string name="home_visual_unknown_mode">Unknown mode</string>
+    <string name="home_visual_stage_mode">%1$s stages · %2$s</string>
+    <string name="home_visual_stage_count">%1$s stages</string>
+    <string name="home_visual_open_device_status">%1$s status, open connection controls</string>
+    <string name="home_visual_more_recipes">More recipes ›</string>
+    <string name="home_visual_panel_title">Preparation and device details</string>
+    <string name="home_visual_bean_label">Coffee beans</string>
+    <string name="home_last_heading">Curve used for the last cup</string>
+    <string name="home_last_reuse">Use again</string>
+    <string name="home_last_unavailable">Last cup\'s curve is unavailable</string>
+    <string name="home_last_draft_changed">Last custom curve\'s settings cannot be verified</string>
+    <string name="home_shortcut_preset">Preset %1$s</string>
+    <string name="home_shortcut_previous">Reuse last cup</string>
+    <string name="home_shortcut_last">Last cup</string>
+    <string name="home_shortcut_pressure_key">Pressure · bar</string>
+    <string name="home_shortcut_flow_key">Flow · mL/s</string>
+</resources>

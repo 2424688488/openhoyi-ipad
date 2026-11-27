@@ -1,0 +1,67 @@
+{
+  "change": "Actual Service preheat cancellation pre-dispatch blockers",
+  "local": {
+    "testApkAndDualLint": "BUILD SUCCESSFUL in 14s",
+    "tasks": 125,
+    "log": "/private/tmp/hoyi-preheat-cancel-blocks-final.log",
+    "independentReview": "No blocking findings after sleep fixture timestamp isolation fix",
+    "scriptSyntax": "passed",
+    "diffCheck": "passed",
+    "productionChanges": "none"
+  },
+  "expectedRuntime": {
+    "phases": 2,
+    "blockedCancels": 20,
+    "fakePreheatWrites": 2,
+    "fakeCancelWrites": 0
+  },
+  "conditions": [
+    "Manual machine extraction",
+    "Wrong machine identity",
+    "Coffee state not READY",
+    "Idle frame missing",
+    "Idle timestamp missing",
+    "Idle timestamp stale",
+    "Idle timestamp in future",
+    "Sleeping idle with fresh timestamp",
+    "Unresolved shot recovery",
+    "Active app extraction"
+  ],
+  "invariants": [
+    "Exact resource for each condition",
+    "Same snapshot identity, preparation state/token and recovery baseline after blocked call",
+    "Durable record and original preference values preserved",
+    "Only original preheat write, zero cancellation dispatch",
+    "Each injected condition restored before next; no BLE/system/permission/component access"
+  ],
+  "boundaries": [
+    "New blockers executed on isolated cloud Android Mock; actual marker and result read",
+    "Detached Service synthetic READY and guarded fake GATT",
+    "Service pre-dispatch checks, not Session final-dispatch race gates",
+    "No hardware/lifecycle/real-time freshness proof",
+    "Original ten cancellation result fixtures remain unchanged and separately required"
+  ],
+  "sourceCommit": "3a8ba37d8af8c501bc2c65526e4678b34138d4b1",
+  "cloudVerified": {
+    "native": {
+      "run": 37547644890,
+      "actualLogRead": true,
+      "protocolChecks": 39823,
+      "capturedNotifications": 32856,
+      "releaseCases": 12
+    },
+    "mockUpgrade": {
+      "run": 37547644833,
+      "actualSeedVerifyResultRead": true,
+      "scope": "Same current source/schema Mock1->2 on qemu"
+    },
+    "mockLifecycle": {
+      "run": 37547644822,
+      "actualArtifactRead": true,
+      "headSha": "3a8ba37d8af8c501bc2c65526e4678b34138d4b1",
+      "result": "Mock lifecycle checks passed",
+      "artifactDirectory": "/private/tmp/hoyi-preheat-blocks-mock-37547644822/mock-lifecycle",
+      "observedMarker": "SERVICE_PREHEAT_CANCEL_BLOCKS_CHECKS_PASSED phases=2 blocks=20 fakePreheatWrites=2 noCancelDispatch=true exactResources=true preservedToken=true preservedBaseline=true retainedPending=true noBle=true detached=true"
+    }
+  }
+}

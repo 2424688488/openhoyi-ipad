@@ -461,7 +461,8 @@ enum AiDocumentOcr {
     /// Converts a finished OCR result into an OCR_TEXT attachment sized for the chat wire.
     static func makeTextAttachment(from original: AiAttachmentRef, result: AiOcrResult) -> PreparedAiAttachment {
         let data = Data(result.text.utf8)
-        let name = AiAttachmentPolicy.typedName((original.name as NSString).deletingPathExtension + ".ocr", ext: "txt")
+        let base = String(AiAttachmentPolicy.safeName((original.name as NSString).deletingPathExtension).prefix(80))
+        let name = base + ".ocr.txt"
         let ref = AiAttachmentRef(id: UUID().uuidString.lowercased(), name: name, mime: "text/plain", size: data.count, kind: .ocrText)
         return PreparedAiAttachment(ref: ref, data: data)
     }

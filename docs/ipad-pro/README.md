@@ -52,36 +52,43 @@
 | 完整备份恢复、外观字号中英与提示音 | 左侧栏「设置」第 4–5 栏 | `OPENHOYI_IPAD_BACKUP` SHA-256 备份恢复（含恢复前自动快照与冲突拦截）+ 4 套色板 + 深浅色 + 本地图片背景遮罩 + 小/标准/大字号 + 中英切换 + 14 条完成音效试听与自动播放 | 模拟器验证通过 |
 | HOYI.AI 助手 | 左侧栏「HOYI.AI」 | 授权门禁 + DeepSeek API 配置 + 文本/JSON 附件提问 + 结束后自动复盘 + AI 配方提案手动确认入库 | 模拟器界面验证通过；联网 API 需用户自填 Key |
 
-## 5. ���˲�©������У�� / ��Կ / ���� / ���أ�
 
-- **���ݻָ�����**��`importLegacyOrBackupData` �����ڴ�������У�� `OPENHOYI_IPAD_BACKUP`����ʽ/�汾/SHA-256 �淶������/�Զ������߷�Χ�� ID ��ͻ/5 ��λ����/��ʷ�ظ� ID ��Ƿ�����/�����˱��ط����ϣ����ȫ��ͨ�����д���Ⲣһ�����滻״̬���κ�ʧ��ֻ��ʾ������ԭ������δȷ��д���¼���ָ�ǰ�Զ�������գ��ɳ��ء�ͬʱ���ݵ��� Codex `HOYI_BACKUP` v1��У�����Ϊֻ���ɰ���ʷ/���߲�Ǩ����ǳɫ�����ԡ���ʾ��ƫ�ã������Ǳ����䷽�붹�⣩��
-- **��Կ**��DeepSeek API Key �뿧�Ȼ� 6 λ����Ĵ� iOS Keychain��ThisDeviceOnly����JSON ״̬�ļ��뱸�ݲ��ٺ����ģ��ɰ������Զ�Ǩ�ơ�
-- **AI ����**������ `AiAttachment.kt`������� 3 ����ͼƬ�ػ�ȥԪ���ݡ��߳���3200��JPEG��1 MiB���ı���128 KiB �Ҿܾ� bidi ���Ʒ���PDF��10 MiB�����ȱ������ֲ㣬�����ֲ���� DeepSeek OCR �˵㡣**ʣ����**��DOCX/PPTX ������Koog ����ʽ���ִ���������������ģ��/����ǿ��ѡ�������˱����Ի�ѹ��δʵ�֣����� Android ���У�������������ʵ API �������û����� Key ������֤��
-- **����**��ȫ��Ŀ�ɵ���ؼ���С�߶�ͳһ ��48pt������ `frame(width:minHeight:)` �Ƿ����ء�
-- **δ��֤**��խ������������Ӣ��/���ֺŽ�ͼ�� CI �� narrow/en/large ģʽ�ɼ��������˹�Ŀ�졣
+## 5. 复核补漏（备份校验 / 密钥 / 触控）
 
-## 6. HOYI.AI ԭ���Ա꣨���� `docs/plans/ai-*.md` �� `mobile/.../Ai*.kt`��upstream `7aa03acd`��
+- **备份恢复事务化**：`importLegacyOrBackupData` 先在内存中完整校验 `OPENHOYI_IPAD_BACKUP`（格式/版本/SHA-256 规范化重算/自定义曲线范围与 ID 冲突/5 槽位引用/历史重复 ID 与非法采样/豆子账本回放与哈希），全部通过后才写豆库并一次性替换状态；任何失败只提示、不改原数据与未确认写入记录。恢复前自动留存快照，可撤回。同时兼容导入 Codex `HOYI_BACKUP` v1（结构校验后作为只读旧版历史/曲线，并迁移深浅色、语言、提示音偏好，不覆盖本机配方与豆库）。
+- **验证**：`BackupRestoreTests` 覆盖有效往返、内容被改、缺校验码、错误格式/版本、槽位引用无效、曲线越界/ID 冲突、历史重复、豆子账本不一致、超 20 MB，以及 store 级“导入失败后配方/历史/外观/豆库/未确认写入记录均保持不变”。
+- **密钥**：DeepSeek API Key 与咖啡机 6 位密码存 iOS Keychain（ThisDeviceOnly），JSON 状态文件与备份不含明文；旧版明文自动迁移。
+- **触控**：可点击控件最小高度统一 ≥48pt，并修正 `frame(width:minHeight:)` 的非法重载。
 
-���� Android ʹ�� Koog ������ܣ�iPad ����ԭ�� Swift ����ͬһ��Լ��ͬһ��Ӧ�̡�ͬһϵͳ��ʾ��ͬһ���߼���Ԥ�㣩�����Ǽ����졣
+## 6. HOYI.AI 原生对标（依据 `docs/plans/ai-*.md` 与 `mobile/.../Ai*.kt`，upstream `7aa03acd`）
 
-| �������� | iPad ʵ�֣��ļ��� | �Զ���֤ |
+上游 Android 使用 Koog 代理框架；iPad 版用原生 Swift 复现同一契约（同一供应商、系统提示、工具集与预算），不是简单聊天。
+
+| 上游能力 | iPad 实现（文件） | 自动验证 |
 | :--- | :--- | :--- |
-| ��Ӧ��/ģ�ͣ�`deepseek-flash`��֧��ͼƬ����`deepseek-v4-pro`�������֣�������ǿ�� low/high/max��`thinking` ������`safety_check` high����� 8192 token | `AiPolicy.swift` `AiModelPolicy`/`AiReasoningEffort`��`AiEngine.swift` ������ | `AiEngineTests.testToolLoop��`��`testImagesAreRejectedForTextOnlyModel��` |
-| ��ʽ�ظ� + ��ȷЭ�鱣����reasoning_content��tool_calls��tool ������ֱ��������У�飩 | `AiEngine.stream`��`AiProtocolHistory.validate` | `testToolLoopStreams��`��`testProtocolHistoryValidation` |
-| 8 ��ֻ�����ߣ�`web_search`��`current_status`��`curves`��`extraction_history`��`extraction_samples`��`custom_curve_document`��`propose_custom_curve`��`present_curve_cards`��ÿ�λظ� ��12 �ι��ߡ���4 �μ�������50 ��ģ������120 �� | `AiEngine.runTool`��`AiProposals.swift`����ȡ�಻��¶�κο������� | `testSearchBudgetStopsAtFour��`��`testCurveCardsMustComeFromCandidates��` |
-| ����������`POST /v1/tools/search`��count=3����ץȡ��ҳ���� http/https �������ܾ� IP/����/���˿�/���˺ţ� | `AiWebSearch` | `testWebSearchUrlSafety��` |
-| �䷽�᰸�����Զ����棺У���ֻ���ڱ༭���д򿪡������û��ֶ����棻`create/replace/copy_from_factory` �ϸ������`transcribe_screenshot` ֻת¼������ֵ���� App ӳ�� schema3��ͼƬ ID ������ App �ṩ�ģ��κ���Ҫȡ������ֵ�ܾ�����ͣ���ԣ�`CustomCurveStartPolicy`��˫ģʽ����ͨ�� | `AiScreenshotProposal`��`AiCurveProposals`��`CurveLibraryView` Ԥ��༭�� | `testScreenshotTranscription��`��`testOrdinaryProposalSchemaIsStrict` |
-| ������ѹ������200K token ʱ�����޹���ժҪ�������������һ�֣�ժҪ�����̳ɹ��ŷ������⣻ʧ�ܲ����ԡ������͡������ݸ� | `AiEngine.compactIfNeeded` | `testCompactionSummarizesOldTurnsOnce��`��`testCompactionFailure��`��`testCheckpointFailure��` |
-| �ضϻظ����ñ�ǡ�δ��ɡ�����ִ�б��ضϵĹ��ߡ����Զ����� | `AiContextPolicy.incomplete` | `testTruncatedAnswerIsMarkedIncomplete��` |
-| ������ͼƬ���ػ�ȥԪ���ݡ����ߡ�3200��JPEG��1 MiB����TXT/MD/CSV/JSON��UTF-8����128 KiB���ܾ�������Ʒ�����PDF/DOCX/PPTX������У�飬��10 MiB���� DOC/PPT �ܾ�������� 3 �����ϼ� ��20 MiB | `AiAttachments.swift` | `AiAttachmentTests` ȫ�� |
-| �ĵ����׶� OCR���ȵ���ȷ�ϲ����� `POST /v1/tools/ocr`��purpose=text_recognition�������֣������ԣ������У��󱣴棬�ٴ�ȷ�ϲŷ����� | `AiDocumentOcr`��`AiAssistantView`������ȷ�Ͽ� | `testOcrResultParsing`��`testOcrMultipartBody��` |
-| �Ự���棺AES-GCM ���ܣ���Կ�� Keychain��ThisDeviceOnly�����������ݡ���ʱ�������븱������ʼ�»Ự���������տ�ͬ�����ܣ������ݸ屣�� | `AiAttachmentVault`��`AppStore.writeAiSession/readAiSession` | `testVaultRoundTripAndTamperDetection` |
-| ����/��˽��ͬ��汾 2���ɲ���ͬ�ⲻ���ܣ�������ͳ�ƣ���ģ��/����/������δȡ�������ر��������Ϊδ֪�� | `AiConsentPolicy`��`AiUsageLedger`��������� | `testModelAndConsentPolicy`��`testUsageLedgerCountsOnlyReportedUsage` |
+| 模型 `deepseek-flash`（支持图片）/`deepseek-v4-pro`（仅文字）；推理强度 low/high/max；thinking 开启、safety_check high、输出 8192 token | `AiPolicy.swift`、`AiEngine.swift` | `AiEngineTests.testToolLoop…`、`testImagesAreRejectedForTextOnlyModel…` |
+| 流式回复 + 精确协议保留（reasoning_content、tool_calls、tool 结果跨轮保留，配对校验） | `AiEngine.stream`、`AiProtocolHistory.validate` | `testToolLoopStreams…`、`testProtocolHistoryValidation` |
+| 8 个只读工具：web_search、current_status、curves、extraction_history、extraction_samples、custom_curve_document、propose_custom_curve、present_curve_cards；每次回复 ≤12 次工具、≤4 次检索、≤50 次模型请求、120 秒 | `AiEngine.runTool`、`AiProposals.swift` | `testSearchBudgetStopsAtFour…`、`testCurveCardsMustComeFromCandidates…` |
+| 联网检索 `POST /v1/tools/search`（count=3，不抓取网页，仅 http/https 域名，拒绝 IP/内网/带端口/带账号） | `AiWebSearch` | `testWebSearchUrlSafety…` |
+| 配方提案永不自动保存：校验后只“在编辑器中打开”，由用户手动保存；`create/replace/copy_from_factory` 严格键集；`transcribe_screenshot` 只转录屏显数值，由 App 映射 schema3，图片 ID 必须由 App 提供；需要取整的数值拒绝；`CustomCurveStartPolicy` 双模式必须通过 | `AiScreenshotProposal`、`AiCurveProposals`、`CurveLibraryView` 预填编辑器 | `testScreenshotTranscription…`、`testOrdinaryProposalSchemaIsStrict` |
+| 上下文压缩：约 200K token 时单次无工具摘要，保留最近完整一轮；摘要先落盘成功才发送问题；失败不重试、不发送、保留草稿 | `AiEngine.compactIfNeeded` | `testCompactionSummarizesOldTurnsOnce…`、`testCompactionFailure…`、`testCheckpointFailure…` |
+| 截断回复永久标记“未完成”，不执行被截断的工具、不自动续发 | `AiContextPolicy.incomplete` | `testTruncatedAnswerIsMarkedIncomplete…` |
+| 附件：图片（重绘去元数据、长边≤3200、JPEG≤1 MiB）、TXT/MD/CSV/JSON（UTF-8、≤128 KiB、拒绝方向控制符）、PDF/DOCX/PPTX（容器校验，≤10 MiB，旧 DOC/PPT 拒绝）；最多 3 个、合计 ≤20 MiB | `AiAttachments.swift` | `AiAttachmentTests` |
+| 文档两阶段 OCR：先单独确认并调用 `POST /v1/tools/ocr`（purpose=text_recognition，仅文字，不重试），结果校验保存后再次确认才发聊天 | `AiDocumentOcr`、`AiAssistantView`（两个确认框） | `testOcrResultParsing`、`testOcrMultipartBody…` |
+| 会话保存：AES-GCM 加密（密钥在 Keychain，ThisDeviceOnly）、不进备份、损坏时保留隔离副本并开始新会话；附件保险库同样加密；待发草稿保存 | `AiAttachmentVault`、`AppStore.writeAiSession/readAiSession` | `testVaultRoundTripAndTamperDetection` |
+| 费用/隐私：同意版本 2（旧布尔同意不接受）；用量统计（按模型/缓存/检索，未取得用量回报的请求标为未知） | `AiConsentPolicy`、`AiUsageLedger`、用量面板 | `testModelAndConsentPolicy`、`testUsageLedgerCountsOnlyReportedUsage` |
 
-### �������Դ��ڵĲ��죨��������
-- ���ΰѹ�Ӧ�� SDK ��˲ʱ���������**�Զ����Բ���ʾ����**��`ai-connection-retry.md`����iPad ��**���Զ�����**��ʧ�ܼ�ͣ�������ݸ壩�������ظ��Ʒѡ�
-- **ƾ�ݴ��ʣ�credential epoch��**�����θ��� API Key �����ɻỰ��iPad ����� Key ��Ự���ֲ��䣨Key ������ֻ�� Keychain����
-- ʧ����ϵ�����`ai-reply-export-diagnostics.md`����ͼƬ��������Ԥ����`ai-image-previews.md`�����������Ʋ˵���ʽδ�����ظ�����֧��ϵͳѡ���ơ�
-- DOCX/PPTX ������У����� ZIP ����Ŀ¼�����Ĵ�С��������������ѹУ�顣
-- �ɰ� `HOYI_BACKUP` �� FNV У�����Ҫ���� JS `JSON.stringify` �ֽ���δ���֣������������ṹУ������ֻ�����롣
-- ��ʵ DeepSeek ������OCR �Ʒѡ������������ֻ�����û������Լ��� API Key ��ʵ�⣻���ֿ����ȫ���ñ���ģ����Ӧ��
+### 追加对标（连接重试 / 诊断 / 凭据代际 / 预览 / 复制）
+- 连接阶段有限重试（`ai-connection-retry.md`）：仅 DNS/无法连接/未联网这类请求尚未送达的错误可重试，最多 5 次、等待 1/2/4/8/16 秒，同一次回复内的摘要/聊天/检索共享额度，界面显示“第 n/5 次重试”并可随时停止；HTTP 错误、鉴权、限流、读取阶段一律不重试；用量只按一次逻辑请求计。验证：`testConnectPhaseRetry…`、`testRetryBudgetStopsAtFive…`、`testHttpAndAuthErrorsAreNeverRetried`。
+- 脱敏诊断事件（`ai-reply-export-diagnostics.md`）：`ai.reply.started/succeeded/failed/cancelled`（随机 attempt id、上次未成功 id、模型/推理强度/附件数、耗时、问题枚举），进入“设置 → 设备信息与日志”现有可导出日志；不含密钥、正文、URL、文件名。
+- 凭据代际隔离：保存另一个 API 密钥会开始新会话，旧会话密文原样保留（不删除）但界面不再可达。
+- 图片缩略预览（`ai-image-previews.md`）：输入区 72pt 横排缩略图 + 独立 48pt 移除按钮；气泡内最大 240×180、保比例、多图横滑；从内存/加密保险库解码并下采样缓存。
+- 回复正文长按菜单提供“复制”，也支持系统文字选择。
+
+### 与上游仍存在的差异（不隐瞒）
+- 上游由 Koog 管理的“代理迭代预算”按图节点计数；iPad 版按模型请求数（≤50）与工具调用数（≤12）计，上限一致、计数口径不同。
+- DOCX/PPTX 的容器校验基于 ZIP 中央目录声明的大小，不对内容做解压校验。
+- 旧版 `HOYI_BACKUP` 的 FNV 校验和需要复现 JS `JSON.stringify` 字节序，未复现；对其做完整结构校验后仅作只读导入（豆子记录只校验、不写入库存）。
+- 诊断事件进入应用日志而非上游 TraceStore ZIP，没有 8 MiB/7 日独立保留策略（日志条数上限 500）。
+- 真实 DeepSeek 联网、OCR 计费、检索结果质量只能在用户填入自己的 API Key 后实测；本仓库测试全部使用本地模拟响应。
+- 窄窗（Slide Over / Split View）的真实多窗口形态无法在 CI 模拟器中重现；CI 用 520pt 宽度容器截图校核布局折叠（侧栏收为图标栏）。

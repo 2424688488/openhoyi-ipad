@@ -177,7 +177,7 @@ enum AiWebSearch {
     }
 
     static func json(_ obj: [String: Any]) -> String {
-        guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+        guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]),
               let s = String(data: d, encoding: .utf8) else { return "{\"status\":\"unavailable\"}" }
         return s
     }

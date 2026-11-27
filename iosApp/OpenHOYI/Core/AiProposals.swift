@@ -191,7 +191,7 @@ func aiOpt(_ condition: Bool, _ value: Any) -> Any { condition ? value : NSNull(
 @MainActor
 extension OpenHoyiStore {
     private static func jsonString(_ obj: [String: Any]) -> String {
-        guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]), let s = String(data: d, encoding: .utf8) else {
+        guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]), let s = String(data: d, encoding: .utf8) else {
             return "{\"status\":\"unavailable\"}"
         }
         return s.count <= 6000 ? s : "{\"status\":\"unavailable\"}"
@@ -286,7 +286,7 @@ extension OpenHoyiStore {
                 "scaleEvidence": "scaleWeightGrams is raw scale weight, not necessarily this cup net weight (tareBaselineConfirmed=\(shot.tareBaselineConfirmed)).",
                 "items": list, "offset": offset, "total": shot.samples.count, "truncated": more,
                 "nextOffset": aiOpt(more && !items.isEmpty, end)]
-            guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]), let s = String(data: d, encoding: .utf8) else { return "{\"status\":\"unavailable\"}" }
+            guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes]), let s = String(data: d, encoding: .utf8) else { return "{\"status\":\"unavailable\"}" }
             return s.count <= 32_000 ? s : ""
         }
         var json = build(page)

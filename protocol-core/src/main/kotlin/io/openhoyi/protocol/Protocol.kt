@@ -6,7 +6,14 @@ class ByteFrame(bytes: ByteArray, private val sensitive: Boolean = false) {
     val size: Int get() = bytes.size
     fun toByteArray(): ByteArray = bytes.copyOf()
     /** Explicit wire export; callers must never log authentication frames. */
-    fun hex(): String = bytes.joinToString("") { "%02X".format(it.toInt() and 255) }
+    fun hex(): String = buildString(bytes.size * 2) {
+        val digits = "0123456789ABCDEF"
+        for (byte in bytes) {
+            val v = byte.toInt() and 0xFF
+            append(digits[v ushr 4])
+            append(digits[v and 0x0F])
+        }
+    }
     override fun toString(): String = if (sensitive) "ByteFrame([REDACTED], size=$size)" else "ByteFrame(${hex()})"
     override fun equals(other: Any?): Boolean = other is ByteFrame && bytes.contentEquals(other.bytes)
     override fun hashCode(): Int = bytes.contentHashCode()
@@ -44,13 +51,13 @@ data class ExtractionTelemetry(
 }
 data class SleepDay(val sleepHour: Int, val sleepMinute: Int, val wakeHour: Int, val wakeMinute: Int)
 class SleepPart(val firstDaySundayIndex: Int, val enabledBits: Int?, days: List<SleepDay>, override val raw: ByteFrame) : HoyiMessage {
-    val days: List<SleepDay> = java.util.Collections.unmodifiableList(days.toList())
+    val days: List<SleepDay> = days.toList()
 }
 data class WeeklySleepDay(val enabled: Boolean, val time: SleepDay)
 
 /** Sunday-first schedule. A complete readback needs both 0x83 sleep fragments. */
 class WeeklySleepSchedule(days: List<WeeklySleepDay>) {
-    val days: List<WeeklySleepDay> = java.util.Collections.unmodifiableList(days.toList())
+    val days: List<WeeklySleepDay> = days.toList()
 
     init {
         require(this.days.size == 7) { "Weekly sleep schedule requires seven days" }

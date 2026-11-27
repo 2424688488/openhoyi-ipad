@@ -1,0 +1,108 @@
+name: OpenHOYI
+options:
+  bundleIdPrefix: io.openhoyi
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.4"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    SUPPORTS_MACCATALYST: NO
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "2"
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    ENABLE_BITCODE: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+targets:
+  OpenHOYI:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: OpenHOYI
+        excludes:
+          - "**/*.md"
+          - "Resources/**"
+          - "Assets.xcassets"
+      - path: OpenHOYI/Resources
+        buildPhase: resources
+      - path: OpenHOYI/Assets.xcassets
+        buildPhase: resources
+    info:
+      path: OpenHOYI/Info.plist
+      properties:
+        CFBundleDisplayName: OpenHOYI
+        CFBundleName: OpenHOYI
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "2"
+        LSRequiresIPhoneOS: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+        UILaunchScreen: {}
+        UIRequiresFullScreen: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        NSBluetoothAlwaysUsageDescription: "OpenHOYI 需要蓝牙权限以连接 HOYI 咖啡机和蓝牙电子秤，用于实时读取萃取数据与控制设备。"
+        NSBluetoothPeripheralUsageDescription: "OpenHOYI 需要蓝牙权限以连接 HOYI 咖啡机和蓝牙电子秤。"
+        NSPhotoLibraryUsageDescription: "OpenHOYI 需要相册权限以便导入本地图片作为应用自定义背景（图片仅保存在本机，不会上传）。"
+        LSSupportsOpeningDocumentsInPlace: true
+        UIFileSharingEnabled: true
+    dependencies:
+      - framework: ../shared-ios/build/XCFrameworks/release/OpenHoyiCore.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.openhoyi.ipad
+        INFOPLIST_FILE: OpenHOYI/Info.plist
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../shared-ios/build/XCFrameworks/release"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+
+  OpenHOYITests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: OpenHOYITests
+    dependencies:
+      - target: OpenHOYI
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: io.openhoyi.ipad.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OpenHOYI.app/OpenHOYI"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGNING_ALLOWED: NO
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../shared-ios/build/XCFrameworks/release"
+
+schemes:
+  OpenHOYI:
+    build:
+      targets:
+        OpenHOYI: all
+        OpenHOYITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - OpenHOYITests

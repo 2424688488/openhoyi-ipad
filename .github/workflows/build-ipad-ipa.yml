@@ -1,0 +1,178 @@
+name: Build iPad Pro Unsigned IPA (OpenHOYI)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "protocol-core/**"
+      - "device-session/**"
+      - "shared-ios/**"
+      - "iosApp/**"
+      - "docs/ipad-pro/**"
+      - ".github/workflows/build-ipad-ipa.yml"
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify KMP Core Protocol & Session JVM Tests
+        run: ./gradlew :protocol-core:jvmTest :device-session:jvmTest
+
+      - name: Verify KMP iOS Runtime & Extraction Gate Regression Tests (iOS Simulator arm64)
+        run: ./gradlew :shared-ios:iosSimulatorArm64Test
+
+      - name: Build OpenHoyiCore KMP Release XCFramework
+        run: ./gradlew :shared-ios:assembleOpenHoyiCoreReleaseXCFramework
+
+      - name: Install XcodeGen & Generate Xcode Project
+        run: |
+          brew install xcodegen
+          cd iosApp
+          xcodegen generate
+
+      - name: Simulator Launch Smoke Test & 12.9/13-inch iPad Pro Graphical Screenshots
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)['devices']
+          candidates = []
+          for rt, devs in sorted(data.items(), reverse=True):
+              if 'iOS' not in rt: continue
+              for d in devs:
+                  name = d.get('name', '')
+                  if d.get('isAvailable') and ('12.9' in name or '13-inch' in name) and 'iPad Pro' in name:
+                      candidates.append(d['udid'])
+              if not candidates:
+                  for d in devs:
+                      if d.get('isAvailable') and 'iPad Pro' in d.get('name', ''):
+                          candidates.append(d['udid'])
+              if candidates: break
+          print(candidates[0] if candidates else '')
+          ")
+          echo "Using iPad Pro Simulator UDID: $SIM_UDID"
+          test -n "$SIM_UDID"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcodebuild \
+            -project iosApp/OpenHOYI.xcodeproj \
+            -scheme OpenHOYI \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath iosApp/build/SimDerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          echo "=== Swift unit tests (backup validation, attachments, AI engine, proposals) ==="
+          xcodebuild test \
+            -project iosApp/OpenHOYI.xcodeproj \
+            -scheme OpenHOYI \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath iosApp/build/SimDerivedData \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee dist-unit-tests.log | grep -E "Test Case|error:|Executed|TEST (SUCCEEDED|FAILED)" | tail -n 120
+          grep -q "TEST SUCCEEDED" dist-unit-tests.log
+          SIM_APP="iosApp/build/SimDerivedData/Build/Products/Debug-iphonesimulator/OpenHOYI.app"
+          # Screenshot-only: allow programmatic rotation on iPad (the shipped Release IPA keeps multitasking enabled).
+          /usr/libexec/PlistBuddy -c "Set :UIRequiresFullScreen true" "$SIM_APP/Info.plist"
+          xcrun simctl install "$SIM_UDID" "$SIM_APP"
+
+          # 1. Cold normal launch smoke test (no demo flag)
+          LAUNCH_OUT=$(xcrun simctl launch "$SIM_UDID" io.openhoyi.ipad)
+          echo "Cold Launched: $LAUNCH_OUT"
+          APP_PID=$(echo "$LAUNCH_OUT" | awk '{print $2}')
+          sleep 5
+          if ! ps -p "$APP_PID" > /dev/null 2>&1; then
+            echo "ERROR: OpenHOYI crashed on cold launch!"
+            for f in ~/Library/Logs/DiagnosticReports/OpenHOYI*.ips; do
+              [ -f "$f" ] && echo "=== $f ===" && head -n 120 "$f"
+            done
+            exit 1
+          fi
+          xcrun simctl terminate "$SIM_UDID" io.openhoyi.ipad || true
+
+          # 2. Capture representative 12.9"/13" iPad Pro landscape graphical UI screenshots
+          mkdir -p dist/screenshots
+          for MODE in home lever extract curves beans history scale ai settings dark darkextract en large narrow portrait; do
+            echo "Capturing screenshot for mode: $MODE"
+            SIMCTL_CHILD_OPENHOYI_SCREENSHOT_MODE="$MODE" xcrun simctl launch "$SIM_UDID" io.openhoyi.ipad
+            sleep 5
+            xcrun simctl io "$SIM_UDID" screenshot "dist/screenshots/ipad-pro-${MODE}.png"
+            xcrun simctl terminate "$SIM_UDID" io.openhoyi.ipad || true
+          done
+          ls -lh dist/screenshots/
+          xcrun simctl shutdown "$SIM_UDID" || true
+
+      - name: Build Unsigned iOS/iPadOS App (arm64)
+        run: |
+          xcodebuild \
+            -project iosApp/OpenHOYI.xcodeproj \
+            -scheme OpenHOYI \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath iosApp/build/DerivedData \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package Ad-Hoc Aligned IPA for Esign (全能签)
+        run: |
+          APP_PATH="iosApp/build/DerivedData/Build/Products/Release-iphoneos/OpenHOYI.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/factory_curves_v3.tsv"
+          test -f "$APP_PATH/factory_wire_v1.tsv"
+          test -f "$APP_PATH/factory_slot_wire_v1.tsv"
+          test -f "$APP_PATH/Assets.car"
+          test -f "$APP_PATH/1.mp3" || test -f "$APP_PATH/brew-feedback/1.mp3"
+          codesign --force --deep --sign - --timestamp=none "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          echo "=== Mach-O Dependencies & Load Commands ==="
+          otool -L "$APP_PATH/OpenHOYI"
+          otool -l "$APP_PATH/OpenHOYI" | grep -A 4 -E "LC_BUILD_VERSION|LC_CODE_SIGNATURE|LC_ENCRYPTION_INFO_64"
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/OpenHOYI.app
+          cd dist
+          zip -r -y OpenHOYI-iPadPro-12.9-graphical-candidate.ipa Payload
+          unzip -l OpenHOYI-iPadPro-12.9-graphical-candidate.ipa | head -n 60
+          ls -lh OpenHOYI-iPadPro-12.9-graphical-candidate.ipa
+
+      - name: Upload Swift unit test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenHOYI-swift-unit-test-log
+          path: dist-unit-tests.log
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload iPad Pro Graphical Screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenHOYI-iPadPro-12.9-screenshots
+          path: dist/screenshots/*.png
+          retention-days: 30
+
+      - name: Upload Candidate Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenHOYI-iPadPro-12.9-graphical-candidate-ipa
+          path: dist/OpenHOYI-iPadPro-12.9-graphical-candidate.ipa
+          retention-days: 30

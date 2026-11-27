@@ -1,7 +1,5 @@
 package io.openhoyi.protocol
 
-import java.time.LocalDateTime
-
 /** Integer wire units. maximumWaterMl is supplied by business policy, never adjusted here. */
 data class StartParameters(
     val pressureLogic: Boolean, val variableFlowLogic: Boolean, val segmentCount: Int, val slot: Int,
@@ -139,10 +137,10 @@ object CoffeeCommands {
         return command(17,2,0,targetC,0)
     }
     /** Six ASCII decimal digits. Password omitted from diagnostic strings and error messages. */
-    fun authenticate(time:LocalDateTime,password:String):EncodedCommand {
+    fun authenticate(time:PlatformDateTime,password:String):EncodedCommand {
         require(password.length==6 && password.all { it in '0'..'9' }) { "Password must contain exactly six ASCII digits" }
-        require(time.year in 2000..2099) { "Authentication year must be 2000..2099" }
-        val b=byteArrayOf(1,12,(time.year-2000).toByte(),time.monthValue.toByte(),time.dayOfMonth.toByte(),time.hour.toByte(),time.minute.toByte(),time.second.toByte()) + password.map { (it - '0').toByte() }.toByteArray() + byteArrayOf(0)
+        require(time.dtYear() in 2000..2099) { "Authentication year must be 2000..2099" }
+        val b=byteArrayOf(1,12,(time.dtYear()-2000).toByte(),time.dtMonthValue().toByte(),time.dtDayOfMonth().toByte(),time.dtHour().toByte(),time.dtMinute().toByte(),time.dtSecond().toByte()) + password.map { (it - '0').toByte() }.toByteArray() + byteArrayOf(0)
         b[14]=b.take(14).fold(0){a,v->a xor (v.toInt() and 255)}.toByte()
         return EncodedCommand(ByteFrame(b,sensitive=true))
     }

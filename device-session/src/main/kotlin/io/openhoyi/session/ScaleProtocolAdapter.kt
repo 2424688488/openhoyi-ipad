@@ -58,7 +58,7 @@ object BookooScaleProtocolAdapter:ScaleProtocolAdapter {
             tareCommand.frame.toByteArray().contentEquals(operation.bytes))
 }
 class OfflineScaleProtocolAdapter(val family:LegacyScaleFamily):ScaleProtocolAdapter {
-    override val id=family.name.lowercase(java.util.Locale.ROOT)
+    override val id=family.name.lowercase()
     override val capabilities=ScaleCapabilities()
     override val writeEndpoint:Endpoint?=null
     override val notifyEndpoint:Endpoint?=null

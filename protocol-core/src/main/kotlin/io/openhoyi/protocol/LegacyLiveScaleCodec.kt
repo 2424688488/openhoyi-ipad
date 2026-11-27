@@ -30,7 +30,7 @@ data class AcaiaUnit(val unit: Int, override val raw: ByteFrame) : AcaiaMessage
 object AcaiaCodec {
     fun identify(variant: AcaiaVariant): EncodedCommand = command(0x0B,
         if (variant == AcaiaVariant.A) ByteArray(15) { 0x2D }
-        else "012345678901234".toByteArray(Charsets.US_ASCII))
+        else "012345678901234".encodeToByteArray())
     fun subscribe(variant: AcaiaVariant): EncodedCommand = command(0x0C,
         byteArrayOf(9, 0, 1, 1, 2, 2, if (variant == AcaiaVariant.A) 5 else 1, 3, 4))
     fun heartbeat(): EncodedCommand = command(0, byteArrayOf(2, 0))

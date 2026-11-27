@@ -1,15 +1,14 @@
 package io.openhoyi.session
 
 import io.openhoyi.protocol.*
-import java.time.LocalDateTime
 
 private const val PROTOCOL_TIMEOUT_REASON = "protocol initialization timeout"
 enum class DeviceRole { COFFEE, BOOKOO }
 enum class DeviceState { DISCONNECTED, CONNECTING, DISCOVERING, SUBSCRIBING, INITIALIZING, SYNCHRONIZING, READY, UNSUPPORTED, FAILED }
-class CoffeeAuthentication(val time:LocalDateTime,private val password:String) {
+class CoffeeAuthentication(val time:PlatformDateTime,private val password:String) {
     fun encode()=encodeAt(time)
-    internal fun encodeAt(currentTime:LocalDateTime)=CoffeeCommands.authenticate(currentTime,password)
-    internal fun atTime(currentTime:LocalDateTime)=CoffeeAuthentication(currentTime,password)
+    internal fun encodeAt(currentTime:PlatformDateTime)=CoffeeCommands.authenticate(currentTime,password)
+    internal fun atTime(currentTime:PlatformDateTime)=CoffeeAuthentication(currentTime,password)
     override fun toString()="CoffeeAuthentication([REDACTED])"
 }
 object KnownGatt {
@@ -27,7 +26,7 @@ class DeviceSession(val role:DeviceRole,driver:GattDriver,private val clock:()->
     private val scaleObservation:(ScaleObservation)->Unit = {},
     private val customPressureStartPermit:(StartParameters)->Boolean = {false},
     private val customCurveStartPermit:(StartParameters)->Boolean = {false},
-    private val wallClock:()->LocalDateTime = LocalDateTime::now,
+    private val wallClock:()->PlatformDateTime = ::currentPlatformDateTime,
     private val synchronizationRefreshPermit:()->Boolean = {false},
     private val trackCoffeeDelivery:Boolean = false) {
     init {

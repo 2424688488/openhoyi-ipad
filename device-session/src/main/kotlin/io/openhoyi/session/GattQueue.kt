@@ -13,7 +13,7 @@ class GattQueue(private val driver: GattDriver, private val clock: () -> Long, p
     private fun record(p:Pending, phase:CoffeeDeliveryPhase) {
         p.coffeeKind?.let { coffeeDelivery?.record(CoffeeDelivery(p.generation,p.token,it,phase)) }
     }
-    private val owner=Thread.currentThread()
+    private val owner=currentOwnerThreadToken()
     private val pending=ArrayDeque<Pending>()
     private var current:Pending?=null
     private var deadline=0L
@@ -24,7 +24,7 @@ class GattQueue(private val driver: GattDriver, private val clock: () -> Long, p
     var transportCloseFailure: Exception? = null; private set
     val inFlight:Boolean get()=current!=null
     internal val settingsRefreshInFlight: Boolean get() = current?.coffeeKind == CoffeeDeliveryKind.SETTINGS_REFRESH
-    private fun assertThread()=check(Thread.currentThread()===owner){"GattQueue accessed outside owner thread"}
+    private fun assertThread()=check(currentOwnerThreadToken()==owner){"GattQueue accessed outside owner thread"}
     fun open():Long {
         assertThread();check(!opening){"reentrant queue open"}
         if (transportCloseFailure != null) throw TransportCloseUncertainException(transportCloseFailure)

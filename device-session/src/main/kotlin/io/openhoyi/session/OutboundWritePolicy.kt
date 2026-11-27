@@ -1,7 +1,6 @@
 package io.openhoyi.session
 
 import io.openhoyi.protocol.*
-import java.time.LocalDateTime
 
 /** Wire-format boundary only. Authentication, freshness and captured-start authorization remain
  * DeviceSession responsibilities. Never invents, repairs, retries or logs payloads. */
@@ -21,7 +20,7 @@ object OutboundWritePolicy {
             1 -> {
                 if(b.size!=15 || u(1)!=12 || (8..13).any { u(it)>9 })false
                 else same(CoffeeCommands.authenticate(
-                    LocalDateTime.of(2000+u(2),u(3),u(4),u(5),u(6),u(7)),
+                    platformDateTimeOf(2000+u(2),u(3),u(4),u(5),u(6),u(7)),
                     (8..13).joinToString(""){u(it).toString()}))
             }
             2 -> when(b.size) {

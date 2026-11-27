@@ -1,4 +1,5 @@
 import SwiftUI
+import ImageIO
 import PhotosUI
 import UniformTypeIdentifiers
 
@@ -9,6 +10,7 @@ struct AiAssistantView: View {
     @State private var staged: [PreparedAiAttachment] = []
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var showKeySheet = false
+    @State private var keyDraft = ""
     @State private var showFilePicker = false
     @State private var showUsage = false
     @State private var showOptions = false
@@ -135,21 +137,25 @@ struct AiAssistantView: View {
                     HStack(spacing: 10) {
                         ForEach(staged) { item in
                             HStack(spacing: 6) {
-                                Text(item.summaryLabel).font(.system(size: 13 * fs, weight: .medium)).foregroundStyle(tokens.ink)
+                                if item.kind == .image {
+                                    AiImageThumb(ref: item.ref, data: item.data, maxWidth: 72, maxHeight: 72)
+                                        .frame(width: 72, height: 72).clipShape(RoundedRectangle(cornerRadius: 10))
+                                } else {
+                                    Text(item.summaryLabel).font(.system(size: 13 * fs, weight: .medium)).foregroundStyle(tokens.ink)
+                                }
                                 Button { staged.removeAll { $0.id == item.id } } label: {
                                     Image(systemName: "xmark.circle.fill").foregroundStyle(tokens.muted).frame(width: 48, height: 48)
-                                }.buttonStyle(.plain)
+                                }.buttonStyle(.plain).accessibilityLabel(store.tr("移除附件", "Remove attachment"))
                             }
-                            .padding(.leading, 12)
-                            .background(tokens.stableSurface).clipShape(Capsule())
-                            .overlay(Capsule().stroke(tokens.accent, lineWidth: 1))
+                            .padding(.leading, 8)
+                            .background(tokens.stableSurface).clipShape(RoundedRectangle(cornerRadius: 14))
+                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(tokens.accent, lineWidth: 1))
                         }
                     }
                     .padding(.horizontal, 20).padding(.vertical, 4)
                 }
                 .background(tokens.activeFill)
             }
-
             composer(tokens: tokens, fs: fs)
         }
     }
@@ -210,10 +216,22 @@ struct AiAssistantView: View {
 
     private func messageView(_ msg: AiChatMessage, tokens: OhThemeTokens, fs: CGFloat) -> some View {
         VStack(alignment: msg.role == .user ? .trailing : .leading, spacing: 8) {
-            if let att = msg.attachmentSummary {
+            let images = (msg.attachments ?? []).filter { $0.kind == .image }
+            if !images.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(images) { ref in AiImageThumb(ref: ref, data: nil, maxWidth: 240, maxHeight: 180).frame(maxWidth: 240, maxHeight: 180).clipShape(RoundedRectangle(cornerRadius: 12)) }
+                    }
+                }
+                .frame(maxWidth: 520, maxHeight: 180, alignment: msg.role == .user ? .trailing : .leading)
+            }
+            if let att = msg.attachmentSummary, (msg.attachments ?? []).contains(where: { $0.kind != .image }) {
                 Text(att).font(.system(size: 12 * fs, weight: .medium)).foregroundStyle(tokens.muted)
             }
             Text(markdown(msg.content))
+                .contextMenu {
+                    Button { UIPasteboard.general.string = msg.content } label: { Label(store.tr("复制", "Copy"), systemImage: "doc.on.doc") }
+                }
                 .font(.system(size: 15 * fs))
                 .textSelection(.enabled)
                 .padding(14)
@@ -378,14 +396,18 @@ struct AiAssistantView: View {
         NavigationStack {
             Form {
                 Section(store.tr("DeepSeek 密钥（系统钥匙串保存，不进备份）", "DeepSeek key (Keychain, excluded from backups)")) {
-                    SecureField("sk-…", text: Binding(get: { store.deepSeek.apiKey }, set: { store.deepSeek.apiKey = $0; store.persistState() }))
+                    SecureField("sk-…", text: $keyDraft)
                 }
+                Section(store.tr("更换为另一个密钥会开始新会话；旧会话加密保留但不再显示。", "A different key starts a new session; the old one stays encrypted but hidden.")) { EmptyView() }
             }
+            .onAppear { keyDraft = store.deepSeek.apiKey }
             .navigationTitle(store.tr("DeepSeek 设置", "DeepSeek Settings"))
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(store.tr("完成", "Done")) { showKeySheet = false } } }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(store.tr("取消", "Cancel")) { showKeySheet = false } }
+                ToolbarItem(placement: .confirmationAction) { Button(store.tr("保存", "Save")) { store.commitAiKey(keyDraft); showKeySheet = false } }
+            }
         }
     }
-
     private func usageSheet(tokens: OhThemeTokens, fs: CGFloat) -> some View {
         let u = store.aiUsage
         return NavigationStack {
@@ -458,5 +480,44 @@ struct AiAssistantView: View {
         let atts = staged
         staged = []
         store.sendAi(text: store.aiDraft, attachments: atts)
+    }
+}
+
+// MARK: - Local image thumbnails (decoded from memory or the encrypted vault, downsampled, cached)
+
+struct AiImageThumb: View {
+    let ref: AiAttachmentRef
+    let data: Data?
+    let maxWidth: CGFloat
+    let maxHeight: CGFloat
+    @State private var image: UIImage?
+
+    private static let cache = NSCache<NSString, UIImage>()
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else {
+                ZStack { Color.gray.opacity(0.15); ProgressView() }
+                    .frame(width: min(maxWidth, 72), height: min(maxHeight, 72))
+            }
+        }
+        .accessibilityLabel(ref.name)
+        .task(id: ref.id) { image = await Self.load(ref: ref, data: data) }
+    }
+
+    static func load(ref: AiAttachmentRef, data: Data?) async -> UIImage? {
+        if let hit = cache.object(forKey: ref.id as NSString) { return hit }
+        let img: UIImage? = await Task.detached(priority: .utility) {
+            let bytes = data ?? (try? AiAttachmentVault.shared.load(ref))
+            guard let bytes, let src = CGImageSourceCreateWithData(bytes as CFData, nil) else { return nil }
+            let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                                         kCGImageSourceThumbnailMaxPixelSize: 512]
+            guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+            return UIImage(cgImage: cg)
+        }.value
+        if let img { cache.setObject(img, forKey: ref.id as NSString) }
+        return img
     }
 }

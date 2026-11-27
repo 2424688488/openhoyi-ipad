@@ -59,3 +59,29 @@
 - **AI 附件**（对齐 `AiAttachment.kt`）：最多 3 个；图片重绘去元数据、边长≤3200、JPEG≤1 MiB；文本≤128 KiB 且拒绝 bidi 控制符；PDF≤10 MiB，优先本地文字层，无文字层调用 DeepSeek OCR 端点。**剩余项**：DOCX/PPTX 附件、Koog 工具式多轮代理、联网检索、模型/推理强度选择、用量账本、对话压缩未实现（上游 Android 独有，待后续）。真实 API 联网需用户自填 Key 才能验证。
 - **触控**：全项目可点击控件最小高度统一 ≥48pt，修正 `frame(width:minHeight:)` 非法重载。
 - **未验证**：窄窗（竖屏）与英文/大字号截图由 CI 的 narrow/en/large 模式采集，尚需人工目检。
+
+## 6. HOYI.AI 原生对标（依据 `docs/plans/ai-*.md` 与 `mobile/.../Ai*.kt`，upstream `7aa03acd`）
+
+上游 Android 使用 Koog 代理框架；iPad 版用原生 Swift 复现同一契约（同一供应商、同一系统提示、同一工具集与预算），不是简单聊天。
+
+| 上游能力 | iPad 实现（文件） | 自动验证 |
+| :--- | :--- | :--- |
+| 供应商/模型：`deepseek-flash`（支持图片）、`deepseek-v4-pro`（仅文字）；推理强度 low/high/max；`thinking` 开启、`safety_check` high、输出 8192 token | `AiPolicy.swift` `AiModelPolicy`/`AiReasoningEffort`；`AiEngine.swift` 请求体 | `AiEngineTests.testToolLoop…`、`testImagesAreRejectedForTextOnlyModel…` |
+| 流式回复 + 精确协议保留（reasoning_content、tool_calls、tool 结果跨轮保留，配对校验） | `AiEngine.stream`、`AiProtocolHistory.validate` | `testToolLoopStreams…`、`testProtocolHistoryValidation` |
+| 8 个只读工具：`web_search`、`current_status`、`curves`、`extraction_history`、`extraction_samples`、`custom_curve_document`、`propose_custom_curve`、`present_curve_cards`；每次回复 ≤12 次工具、≤4 次检索、≤50 次模型请求、120 秒 | `AiEngine.runTool`、`AiProposals.swift`（读取侧不暴露任何控制器） | `testSearchBudgetStopsAtFour…`、`testCurveCardsMustComeFromCandidates…` |
+| 联网检索：`POST /v1/tools/search`（count=3，不抓取网页，仅 http/https 域名、拒绝 IP/内网/带端口/带账号） | `AiWebSearch` | `testWebSearchUrlSafety…` |
+| 配方提案永不自动保存：校验后只“在编辑器中打开”，由用户手动保存；`create/replace/copy_from_factory` 严格键集；`transcribe_screenshot` 只转录屏显数值，由 App 映射 schema3，图片 ID 必须是 App 提供的；任何需要取整的数值拒绝；起停策略（`CustomCurveStartPolicy`）双模式必须通过 | `AiScreenshotProposal`、`AiCurveProposals`、`CurveLibraryView` 预填编辑器 | `testScreenshotTranscription…`、`testOrdinaryProposalSchemaIsStrict` |
+| 上下文压缩：≈200K token 时单次无工具摘要，保留最近完整一轮；摘要先落盘成功才发送问题；失败不重试、不发送、保留草稿 | `AiEngine.compactIfNeeded` | `testCompactionSummarizesOldTurnsOnce…`、`testCompactionFailure…`、`testCheckpointFailure…` |
+| 截断回复永久标记“未完成”，不执行被截断的工具、不自动续发 | `AiContextPolicy.incomplete` | `testTruncatedAnswerIsMarkedIncomplete…` |
+| 附件：图片（重绘去元数据、长边≤3200、JPEG≤1 MiB）、TXT/MD/CSV/JSON（UTF-8、≤128 KiB、拒绝方向控制符）、PDF/DOCX/PPTX（容器校验，≤10 MiB，旧 DOC/PPT 拒绝）；最多 3 个、合计 ≤20 MiB | `AiAttachments.swift` | `AiAttachmentTests` 全部 |
+| 文档两阶段 OCR：先单独确认并调用 `POST /v1/tools/ocr`（purpose=text_recognition，仅文字，不重试），结果校验后保存，再次确认才发聊天 | `AiDocumentOcr`、`AiAssistantView`（两个确认框） | `testOcrResultParsing`、`testOcrMultipartBody…` |
+| 会话保存：AES-GCM 加密（密钥在 Keychain，ThisDeviceOnly）、不进备份、损坏时保留隔离副本并开始新会话；附件保险库同样加密；待发草稿保存 | `AiAttachmentVault`、`AppStore.writeAiSession/readAiSession` | `testVaultRoundTripAndTamperDetection` |
+| 费用/隐私：同意版本 2（旧布尔同意不接受）；用量统计（按模型/缓存/检索，未取得用量回报的请求标为未知） | `AiConsentPolicy`、`AiUsageLedger`、用量面板 | `testModelAndConsentPolicy`、`testUsageLedgerCountsOnlyReportedUsage` |
+
+### 与上游仍存在的差异（不隐瞒）
+- 上游把供应商 SDK 的瞬时网络错误做**自动重试并显示进度**（`ai-connection-retry.md`）；iPad 版**不自动重试**（失败即停并保留草稿），避免重复计费。
+- **凭据代际（credential epoch）**：上游更换 API Key 后隔离旧会话；iPad 版更换 Key 后会话保持不变（Key 本身仍只在 Keychain）。
+- 失败诊断导出（`ai-reply-export-diagnostics.md`）、图片附件缩略预览（`ai-image-previews.md`）、长按复制菜单样式未做；回复文字支持系统选择复制。
+- DOCX/PPTX 的容器校验基于 ZIP 中央目录声明的大小，不对内容做解压校验。
+- 旧版 `HOYI_BACKUP` 的 FNV 校验和需要复现 JS `JSON.stringify` 字节序，未复现；对其做完整结构校验后仅作只读导入。
+- 真实 DeepSeek 联网、OCR 计费、检索结果质量只能在用户填入自己的 API Key 后实测；本仓库测试全部用本地模拟响应。

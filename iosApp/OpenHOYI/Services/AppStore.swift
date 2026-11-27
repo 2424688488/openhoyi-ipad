@@ -128,6 +128,7 @@ final class OpenHoyiStore: ObservableObject {
     @Published var aiContextGeneration: Int = 0
     @Published var pendingEditorCurve: HoyiCurve? = nil
     var aiHasPendingProposal: Bool = false
+    var aiLastFailedAttempt: String?
     var aiLedger = AiUsageLedger()
     var aiEngine: AiEngine!
     var aiTask: Task<Void, Never>?
@@ -1198,6 +1199,26 @@ final class OpenHoyiStore: ObservableObject {
 
     func cancelAi() { aiTask?.cancel() }
 
+    /// A different key starts a new session; the previous one stays encrypted on disk but is no longer reachable (credential epoch isolation).
+    func commitAiKey(_ raw: String) {
+        let new = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let old = deepSeek.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard new != old, !isAiSending else { return }
+        if !old.isEmpty, !new.isEmpty, !(aiMessages.isEmpty && aiProtocol.messages.isEmpty) {
+            let isolated = Self.aiSupportDirectory().appendingPathComponent("ai-session-v1.epoch-\(Int(Date().timeIntervalSince1970)).bin")
+            try? FileManager.default.moveItem(at: Self.aiSessionURL, to: isolated)
+            AiAttachmentVault.shared.remove(ids: aiProtocol.allAttachments.map(\.id))
+            aiMessages = []
+            aiProtocol = AiProtocolHistory.empty(model: deepSeek.model)
+            aiHasPendingProposal = false
+            aiContextGeneration += 1
+            aiNotice = tr("已更换 API 密钥：旧会话加密保留但不再显示，已开始新会话。", "API key changed: the previous session is kept encrypted but hidden; a new session started.")
+        }
+        deepSeek.apiKey = new
+        persistState()
+        saveAiSession()
+    }
+
     func startNewAiSession() {
         aiTask?.cancel()
         AiAttachmentVault.shared.remove(ids: aiProtocol.allAttachments.map(\.id) + aiMessages.flatMap { ($0.attachments ?? []).map(\.id) })
@@ -1282,6 +1303,10 @@ final class OpenHoyiStore: ObservableObject {
         let restore = AiRestorePayload(text: prompt, attachments: attachments)
         let hadPending = aiHasPendingProposal
         let box = AiCompactBox()
+        let attemptId = UUID().uuidString.lowercased()
+        let started = Date()
+        let modelName = AiModelPolicy.known(deepSeek.model)?.id ?? "unknown"
+        appendDiagnostic("ai.reply.started attempt=\(attemptId) previousUnsuccessful=\(aiLastFailedAttempt ?? "none") model=\(modelName) effort=\(deepSeek.effort.rawValue) attachments=\(attachments.count)")
         do {
             let used = aiMessages.reduce(0) { $0 + $1.content.count }
             if aiMessages.count >= 20_000 || used + prompt.count + AiChatPolicy.outputChars > AiContextPolicy.transcriptChars { throw AiProblem.storageLimit }
@@ -1295,6 +1320,11 @@ final class OpenHoyiStore: ObservableObject {
                 history: aiProtocol, input: prompt, attachments: attachments.map(\.ref), config: cfg, data: makeAiToolData(),
                 onStatus: { [weak self] s in Task { @MainActor in self?.handleAiStatus(s) } },
                 onContent: { [weak self] t in Task { @MainActor in self?.aiStreamingText = t } },
+                onRetry: { [weak self] n, wait in
+                    Task { @MainActor in
+                        self?.aiStatus = self?.tr("连接失败，\(wait) 秒后进行第 \(n)/5 次重试（可点停止）…", "Connection failed; retry \(n)/5 in \(wait)s (tap Stop to cancel)…")
+                    }
+                },
                 checkpoint: { next in
                     box.value = next
                     return Self.writeAiSession(messages: snapshot, proto: next, draft: prompt)
@@ -1306,6 +1336,8 @@ final class OpenHoyiStore: ObservableObject {
                                             proposals: result.proposals.isEmpty ? nil : result.proposals,
                                             incomplete: result.incomplete ? true : nil))
             aiProtocol = result.history
+            aiLastFailedAttempt = nil
+            appendDiagnostic("ai.reply.succeeded attempt=\(attemptId) durationMs=\(Int(Date().timeIntervalSince(started) * 1000)) incomplete=\(result.incomplete)")
             if aiDraft.trimmingCharacters(in: .whitespacesAndNewlines) == prompt { aiDraft = "" }
             if !saveAiSession() { showBanner(aiNotice ?? "") }
         } catch {
@@ -1314,6 +1346,13 @@ final class OpenHoyiStore: ObservableObject {
             aiHasPendingProposal = hadPending
             aiRestore = restore
             let problem = (error as? AiProblem) ?? (error is CancellationError ? AiProblem.cancelled : AiProblem.network)
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            if problem == .cancelled {
+                appendDiagnostic("ai.reply.cancelled attempt=\(attemptId) durationMs=\(ms)")
+            } else {
+                aiLastFailedAttempt = attemptId
+                appendDiagnostic("ai.reply.failed attempt=\(attemptId) problem=\(problem.rawValue) durationMs=\(ms)")
+            }
             aiNotice = problem.message(isEn)
             saveAiSession()
         }

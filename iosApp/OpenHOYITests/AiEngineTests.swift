@@ -6,6 +6,7 @@ import UIKit
 final class MockDeepSeekProtocol: URLProtocol {
     static var handler: ((URLRequest, [String: Any]) -> (Int, Data))?
     static var seen: [[String: Any]] = []
+    static var connectFailures = 0
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -28,6 +29,11 @@ final class MockDeepSeekProtocol: URLProtocol {
     }
 
     override func startLoading() {
+        if Self.connectFailures > 0 {
+            Self.connectFailures -= 1
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
         let b = body()
         Self.seen.append(b)
         guard let h = Self.handler else {
@@ -51,6 +57,7 @@ final class AiEngineTests: XCTestCase {
         super.setUp()
         MockDeepSeekProtocol.handler = nil
         MockDeepSeekProtocol.seen = []
+        MockDeepSeekProtocol.connectFailures = 0
     }
 
     private func engine(_ ledger: AiUsageLedger = AiUsageLedger()) -> AiEngine {
@@ -298,5 +305,49 @@ final class AiEngineTests: XCTestCase {
         XCTAssertFalse(result.history.messagesJSON.contains("base64"))
         XCTAssertEqual(result.history.allAttachments.first?.id, att.id)
         XCTAssertTrue(result.history.hasImages)
+    }
+
+    // MARK: Connection-phase retry (ai-connection-retry.md)
+
+    func testConnectPhaseRetryUsesBackoffAndReportsProgress() async throws {
+        MockDeepSeekProtocol.connectFailures = 2
+        MockDeepSeekProtocol.handler = { _, _ in (200, self.finalAnswer("ok")) }
+        let e = engine()
+        var waits: [Double] = []
+        e.retrySleep = { waits.append($0) }
+        var indexes: [Int] = []
+        let r = try await e.reply(history: .empty(), input: "hi", attachments: [], config: cfg, data: data(), onStatus: { _ in }, onContent: { _ in },
+                                  onRetry: { n, _ in indexes.append(n) }, checkpoint: { _ in true })
+        XCTAssertEqual(r.text, "ok")
+        XCTAssertEqual(waits, [1, 2])
+        XCTAssertEqual(indexes, [1, 2])
+    }
+
+    func testRetryBudgetStopsAtFiveAndNeverOvercountsRequests() async throws {
+        MockDeepSeekProtocol.connectFailures = 99
+        let ledger = AiUsageLedger()
+        let e = engine(ledger)
+        var waits: [Double] = []
+        e.retrySleep = { waits.append($0) }
+        do {
+            _ = try await e.reply(history: .empty(), input: "hi", attachments: [], config: cfg, data: data(), onStatus: { _ in }, onContent: { _ in }, checkpoint: { _ in true })
+            XCTFail("expected network failure")
+        } catch let p as AiProblem { XCTAssertEqual(p, .network) }
+        XCTAssertEqual(waits, [1, 2, 4, 8, 16])
+        XCTAssertEqual(ledger.snapshot.requests, 1)      // one logical request, not six
+    }
+
+    func testHttpAndAuthErrorsAreNeverRetried() async throws {
+        var hits = 0
+        MockDeepSeekProtocol.handler = { _, _ in hits += 1; return (500, Data()) }
+        let e = engine()
+        var waits: [Double] = []
+        e.retrySleep = { waits.append($0) }
+        do {
+            _ = try await e.reply(history: .empty(), input: "hi", attachments: [], config: cfg, data: data(), onStatus: { _ in }, onContent: { _ in }, checkpoint: { _ in true })
+            XCTFail("expected failure")
+        } catch let p as AiProblem { XCTAssertEqual(p, .network) }
+        XCTAssertEqual(hits, 1)
+        XCTAssertTrue(waits.isEmpty)
     }
 }

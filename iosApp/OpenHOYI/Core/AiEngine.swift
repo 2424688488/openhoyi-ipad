@@ -123,6 +123,26 @@ final class AiEngine {
     let ledger: AiUsageLedger
     private let vault: AiAttachmentVault
     private let session: URLSession
+    /// Connection-phase retry only (DNS / connect failures): up to 5 retries, 1/2/4/8/16 s, shared per reply.
+    var retrySleep: (Double) async throws -> Void = { try await Task.sleep(nanoseconds: UInt64($0 * 1_000_000_000)) }
+    private var retriesUsed = 0
+    private var onRetry: (Int, Int) -> Void = { _, _ in }
+    static let maxConnectRetries = 5
+    static let connectPhaseCodes: Set<URLError.Code> = [.cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet]
+
+    func withConnectRetry<T>(_ op: () async throws -> T) async throws -> T {
+        while true {
+            do { return try await op() }
+            catch let e as URLError where Self.connectPhaseCodes.contains(e.code) {
+                // The request never reached the server, so retrying cannot double-bill.
+                guard retriesUsed < Self.maxConnectRetries else { throw e }
+                retriesUsed += 1
+                let wait = 1 << (retriesUsed - 1)
+                onRetry(retriesUsed, wait)
+                try await retrySleep(Double(wait))
+            }
+        }
+    }
 
     init(ledger: AiUsageLedger, vault: AiAttachmentVault = .shared, session: URLSession? = nil) {
         self.ledger = ledger
@@ -274,7 +294,7 @@ final class AiEngine {
         var usageRaw: [String: Any]? = nil
         var wireBytes = 0
         do {
-            let (bytes, resp) = try await session.bytes(for: req)
+            let (bytes, resp) = try await withConnectRetry { try await self.session.bytes(for: req) }
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) { throw mapStatus(http.statusCode) }
             for try await line in bytes.lines {
                 try Task.checkCancellation()
@@ -340,7 +360,7 @@ final class AiEngine {
         let req = try request(body, apiKey: apiKey, stream: false)
         let ledgerId = ledger.begin(kind: .chat, model: model)
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await withConnectRetry { try await self.session.data(for: req) }
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) { throw mapStatus(http.statusCode) }
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any], root["error"] == nil,
                   let choice = (root["choices"] as? [[String: Any]])?.first,
@@ -424,7 +444,10 @@ final class AiEngine {
 
     func reply(history: AiProtocolHistory, input: String, attachments: [AiAttachmentRef], config: AiReplyConfig,
                data: AiToolData, onStatus: @escaping (String) -> Void, onContent: @escaping (String) -> Void,
+               onRetry: @escaping (Int, Int) -> Void = { _, _ in },
                checkpoint: @escaping (AiProtocolHistory) -> Bool) async throws -> AiReplyResult {
+        retriesUsed = 0
+        self.onRetry = onRetry
         let model = AiModelPolicy.normalized(config.model)
         guard !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, input.count <= AiChatPolicy.inputChars else { throw AiProblem.inputLimit }
         guard AiModelPolicy.accepts(model: model, hasImages: history.hasImages || attachments.contains { $0.kind == .image }) else { throw AiProblem.model }
@@ -602,7 +625,7 @@ final class AiEngine {
         req.httpBody = body
         let id = ledger.begin(kind: .search)
         do {
-            let (data, resp) = try await session.data(for: req)
+            let (data, resp) = try await withConnectRetry { try await self.session.data(for: req) }
             if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 ledger.finish(id, search: .failed)
                 switch http.statusCode {

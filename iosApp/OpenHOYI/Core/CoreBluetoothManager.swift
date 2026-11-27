@@ -272,7 +272,7 @@ final class CoreBluetoothGattDriver: NSObject, IosGattTransport, CBPeripheralDel
 
 /// Shared CBCentralManager coordinating BLE scanning and delegating connections to Coffee & Scale drivers.
 final class OpenHoyiBleCentral: NSObject, CBCentralManagerDelegate {
-    private var central: CBCentralManager!
+    private var central: CBCentralManager?
     let coffeeDriver = CoreBluetoothGattDriver(role: .coffee)
     let scaleDriver = CoreBluetoothGattDriver(role: .scale)
 
@@ -285,19 +285,26 @@ final class OpenHoyiBleCentral: NSObject, CBCentralManagerDelegate {
 
     override init() {
         super.init()
-        central = CBCentralManager(delegate: self, queue: .main)
-        coffeeDriver.central = central
-        scaleDriver.central = central
         coffeeDriver.peripheralResolver = { [weak self] id in self?.resolvePeripheral(id) }
         scaleDriver.peripheralResolver = { [weak self] id in self?.resolvePeripheral(id) }
     }
 
-    var isPoweredOn: Bool { central.state == .poweredOn }
+    /// Lazily activates CBCentralManager after the SwiftUI window has appeared, avoiding pre-scene TCC crashes.
+    func activateIfNeeded() {
+        guard central == nil else { return }
+        let manager = CBCentralManager(delegate: self, queue: .main, options: [CBCentralManagerOptionShowPowerAlertKey: false])
+        central = manager
+        coffeeDriver.central = manager
+        scaleDriver.central = manager
+    }
+
+    var isPoweredOn: Bool { central?.state == .poweredOn }
 
     func resolvePeripheral(_ id: String) -> CBPeripheral? {
         if let cached = peripheralsById[id] { return cached }
+        activateIfNeeded()
         if let uuid = UUID(uuidString: id),
-           let retrieved = central.retrievePeripherals(withIdentifiers: [uuid]).first {
+           let retrieved = central?.retrievePeripherals(withIdentifiers: [uuid]).first {
             peripheralsById[id] = retrieved
             return retrieved
         }
@@ -305,7 +312,8 @@ final class OpenHoyiBleCentral: NSObject, CBCentralManagerDelegate {
     }
 
     func startScan(duration: TimeInterval = 8.0) {
-        guard central.state == .poweredOn else { return }
+        activateIfNeeded()
+        guard let central, central.state == .poweredOn else { return }
         stopScan()
         central.scanForPeripherals(withServices: nil, options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
         onScanStateChanged?(true)
@@ -317,7 +325,7 @@ final class OpenHoyiBleCentral: NSObject, CBCentralManagerDelegate {
     func stopScan() {
         scanTimer?.invalidate()
         scanTimer = nil
-        if central.isScanning {
+        if let central, central.isScanning {
             central.stopScan()
         }
         onScanStateChanged?(false)

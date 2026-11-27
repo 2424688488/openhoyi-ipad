@@ -31,6 +31,9 @@ jobs:
       - name: Verify KMP Core Protocol & Session JVM Tests
         run: ./gradlew :protocol-core:jvmTest :device-session:jvmTest
 
+      - name: Verify KMP iOS Runtime Smoke Tests (iOS Simulator arm64)
+        run: ./gradlew :shared-ios:iosSimulatorArm64Test
+
       - name: Build OpenHoyiCore KMP Release XCFramework
         run: ./gradlew :shared-ios:assembleOpenHoyiCoreReleaseXCFramework
 
@@ -39,6 +42,56 @@ jobs:
           brew install xcodegen
           cd iosApp
           xcodegen generate
+
+      - name: Simulator Launch Smoke Test (Catch Any Launch Crash Before Packaging IPA)
+        run: |
+          SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)['devices']
+          candidates = []
+          for rt, devs in sorted(data.items(), reverse=True):
+              if 'iOS' not in rt: continue
+              for d in devs:
+                  if d.get('isAvailable') and 'iPad Pro' in d.get('name', ''):
+                      candidates.append(d['udid'])
+              if not candidates:
+                  for d in devs:
+                      if d.get('isAvailable') and 'iPad' in d.get('name', ''):
+                          candidates.append(d['udid'])
+              if candidates: break
+          print(candidates[0] if candidates else '')
+          ")
+          echo "Using Simulator UDID: $SIM_UDID"
+          test -n "$SIM_UDID"
+          xcrun simctl boot "$SIM_UDID" || true
+          xcrun simctl bootstatus "$SIM_UDID" -b
+          xcodebuild \
+            -project iosApp/OpenHOYI.xcodeproj \
+            -scheme OpenHOYI \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath iosApp/build/SimDerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          SIM_APP="iosApp/build/SimDerivedData/Build/Products/Debug-iphonesimulator/OpenHOYI.app"
+          xcrun simctl install "$SIM_UDID" "$SIM_APP"
+          LAUNCH_OUT=$(xcrun simctl launch "$SIM_UDID" io.openhoyi.ipad)
+          echo "Launched: $LAUNCH_OUT"
+          APP_PID=$(echo "$LAUNCH_OUT" | awk '{print $2}')
+          sleep 6
+          if ps -p "$APP_PID" > /dev/null 2>&1; then
+            echo "SUCCESS: OpenHOYI stayed alive on iPad Simulator (PID $APP_PID)!"
+          else
+            echo "ERROR: OpenHOYI crashed shortly after launch! Checking DiagnosticReports..."
+            ls -lt ~/Library/Logs/DiagnosticReports/ | head -n 20 || true
+            for f in ~/Library/Logs/DiagnosticReports/OpenHOYI*.ips; do
+              [ -f "$f" ] && echo "=== $f ===" && head -n 120 "$f"
+            done
+            exit 1
+          fi
+          xcrun simctl terminate "$SIM_UDID" io.openhoyi.ipad || true
+          xcrun simctl shutdown "$SIM_UDID" || true
 
       - name: Build Unsigned iOS/iPadOS App (arm64)
         run: |
@@ -54,16 +107,24 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES \
             build
 
-      - name: Package Unsigned IPA for Esign (全能签)
+      - name: Package Ad-Hoc Aligned IPA for Esign (全能签)
         run: |
           APP_PATH="iosApp/build/DerivedData/Build/Products/Release-iphoneos/OpenHOYI.app"
           test -d "$APP_PATH"
           test -f "$APP_PATH/factory_curves_v3.tsv"
           test -f "$APP_PATH/factory_wire_v1.tsv"
           test -f "$APP_PATH/factory_slot_wire_v1.tsv"
+          # Apply official Apple ad-hoc codesign so the arm64 Mach-O has a valid,
+          # page-aligned LC_CODE_SIGNATURE load command before Esign (zsign) re-signs it.
+          codesign --force --deep --sign - --timestamp=none "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          echo "=== Mach-O Dependencies & Load Commands ==="
+          otool -L "$APP_PATH/OpenHOYI"
+          otool -l "$APP_PATH/OpenHOYI" | grep -A 4 -E "LC_BUILD_VERSION|LC_CODE_SIGNATURE|LC_ENCRYPTION_INFO_64"
+          echo "=== Compiled Info.plist ==="
+          plutil -p "$APP_PATH/Info.plist"
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/OpenHOYI.app
           cd dist

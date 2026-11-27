@@ -3,6 +3,7 @@ import SwiftUI
 enum SidebarSection: String, CaseIterable, Identifiable {
     case workbench = "萃取工作台"
     case curves = "曲线配方库"
+    case beans = "豆子库存"
     case machine = "机器控制"
     case history = "萃取历史"
     case ai = "HOYI.AI"
@@ -13,6 +14,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         switch self {
         case .workbench: return "gauge.with.dots.needle.67percent"
         case .curves: return "waveform.path.ecg"
+        case .beans: return "shippingbox"
         case .machine: return "slider.horizontal.3"
         case .history: return "clock.arrow.circlepath"
         case .ai: return "sparkles"
@@ -90,6 +92,7 @@ struct MainSplitView: View {
                         switch selection ?? .workbench {
                         case .workbench: BrewWorkbenchView()
                         case .curves: CurveLibraryView()
+                        case .beans: BeanInventoryView()
                         case .machine: MachineControlView()
                         case .history: HistoryView()
                         case .ai: AiAssistantView()
@@ -105,6 +108,7 @@ struct MainSplitView: View {
         .sheet(isPresented: $showBleSheet) {
             BleConnectionSheet()
                 .environmentObject(store)
+                .onAppear { store.activateBluetoothIfNeeded() }
         }
     }
 }

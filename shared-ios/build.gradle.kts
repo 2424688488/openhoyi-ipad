@@ -26,5 +26,10 @@ kotlin {
                 api(project(":device-session"))
             }
         }
+        commonTest {
+            dependencies {
+                implementation(kotlin("test"))
+            }
+        }
     }
 }

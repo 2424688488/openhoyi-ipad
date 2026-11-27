@@ -233,14 +233,37 @@ enum FactoryCurveLoader {
         for res in ["factory_wire_v1", "factory_slot_wire_v1"] {
             guard let url = Bundle.main.url(forResource: res, withExtension: "tsv"),
                   let content = try? String(contentsOf: url, encoding: .utf8) else { continue }
-            for line in content.components(separatedBy: .newlines).dropFirst() {
-                let parts = line.split(separator: "\t").map(String.init)
-                for p in parts.dropFirst() where p.count == 40 && p.hasPrefix("02") {
-                    frames.insert(p)
+            for rawLine in content.components(separatedBy: .newlines).dropFirst() {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                if line.isEmpty { continue }
+                let parts = line.split(separator: "\t").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                for p in parts.dropFirst() where isValidLegacyStartFrame(p) {
+                    if frames.count < 1200 {
+                        frames.insert(p)
+                    }
                 }
             }
         }
         return frames
+    }
+
+    private static func isValidLegacyStartFrame(_ hex: String) -> Bool {
+        guard hex.count == 40, hex.hasPrefix("02") else { return false }
+        var xorAcc: UInt8 = 0
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(20)
+        var idx = hex.startIndex
+        for _ in 0..<20 {
+            let next = hex.index(idx, offsetBy: 2)
+            let pair = hex[idx..<next]
+            guard pair.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "A" && $0 <= "F") }),
+                  let val = UInt8(pair, radix: 16) else { return false }
+            bytes.append(val)
+            xorAcc ^= val
+            idx = next
+        }
+        let slot = Int(bytes[1] & 0x07)
+        return xorAcc == 0 && ((1...5).contains(slot) || slot == 7)
     }
 
     private static func decodeBase64Url(_ input: String) -> String {
@@ -281,6 +304,9 @@ struct ExtractionRecord: Identifiable, Codable, Equatable {
     var notes: String = ""
     var rating: Int = 0
     var aiReview: String? = nil
+    var beanBatchId: String? = nil
+    var beanName: String? = nil
+    var beanDoseMg: Int64? = nil
 }
 
 // MARK: - Legacy UniApp History & Curves (Read-only Import/Export compatible with Android OpenHOYI)

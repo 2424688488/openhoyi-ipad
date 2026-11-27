@@ -44,6 +44,12 @@ final class OpenHoyiStore: ObservableObject {
     @Published var legacyHistory: [LegacyShotRecord] = []
     @Published var legacyCurves: LegacyCurveBundle? = nil
 
+    // MARK: - Bean Inventory
+    @Published var beanBatches: [BeanBatchBalance] = []
+    @Published var beanEvents: [BeanInventoryEvent] = []
+    @Published var pendingBeanDose: PendingBeanDose? = nil
+    @Published var beanCorruptionWarning: String? = nil
+
     // MARK: - Appearance, AI & Diagnostics
     @Published var appearance = AppAppearanceSettings()
     @Published var deepSeek = DeepSeekSettings()
@@ -54,6 +60,7 @@ final class OpenHoyiStore: ObservableObject {
 
     // MARK: - Internals
     private let bleCentral = OpenHoyiBleCentral()
+    private let beanEngine = BeanInventoryEngine()
     private var bridge: IosDeviceBridge!
     private var bridgeListener: BridgeListenerProxy!
     private var tickTimer: Timer?
@@ -70,6 +77,7 @@ final class OpenHoyiStore: ObservableObject {
         factoryCurves = FactoryCurveLoader.loadBundledCurves()
         let verifiedFrames = FactoryCurveLoader.loadVerifiedStartFrames()
         loadPersistedState()
+        reloadBeanInventory()
 
         let proxy = BridgeListenerProxy()
         proxy.store = self
@@ -143,7 +151,12 @@ final class OpenHoyiStore: ObservableObject {
 
     // MARK: - BLE Actions
 
+    func activateBluetoothIfNeeded() {
+        bleCentral.activateIfNeeded()
+    }
+
     func startScan() {
+        bleCentral.activateIfNeeded()
         discoveredDevices.removeAll()
         bleCentral.startScan(duration: 8.0)
         appendDiagnostic("开始扫描 HOYI 咖啡机与蓝牙电子秤...")
@@ -775,6 +788,7 @@ final class OpenHoyiStore: ObservableObject {
         let curve = activeCurve
         let peakP = liveSamples.map(\.pressureBar).max() ?? 0
         let avgT = liveSamples.map(\.brewTempC).reduce(0, +) / Double(liveSamples.count)
+        let linkedDose = (pendingBeanDose?.confirmed == true) ? pendingBeanDose : nil
         let record = ExtractionRecord(
             createdAt: activeShotStart ?? Date(),
             curveId: curve?.id ?? "unknown",
@@ -784,11 +798,116 @@ final class OpenHoyiStore: ObservableObject {
             avgTempC: avgT,
             totalWaterMl: liveSamples.last?.totalWaterMl ?? totalWaterMl,
             finalWeightG: liveSamples.last?.scaleWeightG ?? scaleWeightG,
-            samples: liveSamples
+            samples: liveSamples,
+            beanBatchId: linkedDose?.batchId,
+            beanName: linkedDose?.beanName,
+            beanDoseMg: linkedDose?.doseMg
         )
+        if linkedDose != nil {
+            pendingBeanDose = nil
+        }
         history.insert(record, at: 0)
         persistState()
         triggerAutoShotReviewIfEnabled(record: record)
+    }
+
+    // MARK: - Bean Inventory Actions
+
+    private var beanLedgerURL: URL { appSupportDirectory().appendingPathComponent("bean-inventory-v1.json") }
+
+    func reloadBeanInventory() {
+        beanEngine.load(from: beanLedgerURL)
+        beanBatches = beanEngine.batches
+        beanEvents = beanEngine.events
+        beanCorruptionWarning = beanEngine.corruptionWarning
+    }
+
+    func addBeanBatch(
+        beanName: String,
+        roaster: String,
+        initialGrams: Double,
+        purchasedOn: Date?,
+        roastedOn: Date?,
+        openedOn: Date?,
+        notes: String,
+        existingBeanId: String? = nil
+    ) {
+        do {
+            _ = try beanEngine.addBatch(
+                beanName: beanName,
+                roaster: roaster,
+                initialGrams: initialGrams,
+                purchasedOn: purchasedOn,
+                roastedOn: roastedOn,
+                openedOn: openedOn,
+                notes: notes,
+                existingBeanId: existingBeanId,
+                storageURL: beanLedgerURL
+            )
+            reloadBeanInventory()
+            showBanner("已入库：\(beanName)（\(String(format: "%.1f", initialGrams))g）")
+        } catch {
+            showBanner("入库失败：\(error.localizedDescription)")
+        }
+    }
+
+    func savePendingBeanDose(batch: CoffeeBeanBatch, grams: Double) {
+        let mg = Int64((grams * 1000.0).rounded())
+        guard mg > 0 else { return }
+        pendingBeanDose = PendingBeanDose(
+            eventId: UUID().uuidString,
+            batchId: batch.id,
+            beanName: batch.bean.name,
+            doseMg: mg,
+            confirmed: false,
+            confirmedAt: nil
+        )
+        persistState()
+        showBanner("已保存本次用豆选择（尚未扣库存），请核对后点击确认扣减")
+    }
+
+    func confirmPendingBeanDose() {
+        guard var pending = pendingBeanDose, !pending.confirmed else { return }
+        do {
+            _ = try beanEngine.consume(
+                eventId: pending.eventId,
+                batchId: pending.batchId,
+                amountMg: pending.doseMg,
+                storageURL: beanLedgerURL
+            )
+            pending.confirmed = true
+            pending.confirmedAt = Date()
+            pendingBeanDose = pending
+            reloadBeanInventory()
+            persistState()
+            showBanner("已确认扣减 \(String(format: "%.2f", Double(pending.doseMg) / 1000.0))g，将关联下一杯萃取")
+        } catch {
+            showBanner("扣减失败：\(error.localizedDescription)")
+        }
+    }
+
+    func cancelPendingBeanDose() {
+        pendingBeanDose = nil
+        persistState()
+        showBanner("已清除本次用豆选择（已扣库存不自动返还，如需更正请使用库存调整）")
+    }
+
+    func adjustBeanBatch(batchId: String, deltaGrams: Double, reason: String) {
+        let deltaMg = Int64((deltaGrams * 1000.0).rounded())
+        do {
+            _ = try beanEngine.adjust(batchId: batchId, deltaMg: deltaMg, reason: reason, storageURL: beanLedgerURL)
+            reloadBeanInventory()
+            showBanner("库存调整已记录")
+        } catch {
+            showBanner("调整失败：\(error.localizedDescription)")
+        }
+    }
+
+    func exportBeanInventoryURL() -> URL? {
+        guard let data = beanEngine.exportJSON() else { return nil }
+        let fileUrl = FileManager.default.temporaryDirectory.appendingPathComponent("openhoyi-beans-\(Int(Date().timeIntervalSince1970)).json")
+        try? data.write(to: fileUrl)
+        return fileUrl
     }
 
     // MARK: - Persistence & Helpers
@@ -815,6 +934,7 @@ final class OpenHoyiStore: ObservableObject {
         var deepSeek: DeepSeekSettings
         var aiMessages: [AiChatMessage]
         var coffeePassword: String
+        var pendingBeanDose: PendingBeanDose?
     }
 
     private func appSupportDirectory() -> URL {
@@ -837,7 +957,8 @@ final class OpenHoyiStore: ObservableObject {
             appearance: appearance,
             deepSeek: deepSeek,
             aiMessages: Array(aiMessages.suffix(60)),
-            coffeePassword: coffeePassword
+            coffeePassword: coffeePassword,
+            pendingBeanDose: pendingBeanDose
         )
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -861,6 +982,7 @@ final class OpenHoyiStore: ObservableObject {
         deepSeek = payload.deepSeek
         aiMessages = payload.aiMessages
         coffeePassword = payload.coffeePassword
+        pendingBeanDose = payload.pendingBeanDose
     }
 }
 

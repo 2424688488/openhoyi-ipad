@@ -8,6 +8,7 @@ struct HomeGraphicalDashboardView: View {
     @State private var confirmBoilerToggle: String? = nil // "brew" | "steam"
     @State private var showExchangeMenu = false
     @State private var importedPreviewCurve: HoyiCurve? = nil
+    @State private var contentWidth: CGFloat = 920
 
     var body: some View {
         let tokens = store.tokens(colorScheme: colorScheme)
@@ -82,9 +83,16 @@ struct HomeGraphicalDashboardView: View {
                     }
 
                     // 3. Center 3-Column Graphical Stage: 3D HOYI Machine + Brew Boiler Dial + Steam Boiler Dial
-                    GeometryReader { geo in
-                        let compact = geo.size.width < 760
-                        if compact {
+                    Group {
+                        if contentWidth < 520 {
+                            VStack(spacing: 18) {
+                                machineHeroGraphic
+                                    .frame(height: 200)
+                                brewDial(tokens: tokens, fs: fs, en: en)
+                                steamDial(tokens: tokens, fs: fs, en: en)
+                            }
+                            .frame(maxWidth: .infinity)
+                        } else if contentWidth < 760 {
                             VStack(spacing: 20) {
                                 machineHeroGraphic
                                     .frame(height: 240)
@@ -93,6 +101,7 @@ struct HomeGraphicalDashboardView: View {
                                     steamDial(tokens: tokens, fs: fs, en: en)
                                 }
                             }
+                            .frame(maxWidth: .infinity)
                         } else {
                             HStack(alignment: .center, spacing: 28) {
                                 machineHeroGraphic
@@ -102,9 +111,9 @@ struct HomeGraphicalDashboardView: View {
                                 steamDial(tokens: tokens, fs: fs, en: en)
                                     .frame(maxWidth: .infinity)
                             }
+                            .frame(minHeight: 370)
                         }
                     }
-                    .frame(minHeight: 390)
                     .padding(.vertical, 6)
 
                     // 4. Bottom Quick Curves Deck (快捷曲线 + 分享与导入 + 上一次萃取/再次使用 + 5 Graphical Slot Cards)
@@ -180,9 +189,14 @@ struct HomeGraphicalDashboardView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 30)
+                .padding(.horizontal, contentWidth < 520 ? 16 : 30)
                 .padding(.vertical, 18)
             }
+            .background(GeometryReader { geo in
+                Color.clear
+                    .onAppear { contentWidth = geo.size.width }
+                    .onChange(of: geo.size.width) { contentWidth = $0 }
+            })
 
             // Floating Lever Settings Popover (Matches 拨杆设置-展开-离线预览.png)
             if store.showLeverPopover {

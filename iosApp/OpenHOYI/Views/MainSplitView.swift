@@ -35,6 +35,7 @@ struct MainSplitView: View {
                                             Text(tab.title(store.isEn))
                                                 .font(.system(size: 16 * fs, weight: active ? .bold : .medium))
                                                 .lineLimit(1)
+                                                .minimumScaleFactor(0.85)
                                             Spacer(minLength: 0)
                                         }
                                         if tab == .extract && store.isExtracting {
@@ -142,7 +143,7 @@ struct MainSplitView: View {
                     .padding(.horizontal, 10)
                     .padding(.bottom, 14)
                 }
-                .frame(width: compact ? 76 : 144)
+                .frame(width: compact ? 76 : 156)
                 .background(tokens.paper)
                 .overlay(alignment: .trailing) {
                     Rectangle().fill(tokens.line).frame(width: 1)

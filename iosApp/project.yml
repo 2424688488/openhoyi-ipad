@@ -18,6 +18,7 @@ settings:
     CODE_SIGNING_REQUIRED: NO
     CODE_SIGN_IDENTITY: ""
     ENABLE_BITCODE: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
 targets:
   OpenHOYI:
@@ -28,10 +29,12 @@ targets:
       - path: OpenHOYI
         excludes:
           - "**/*.md"
-    resources:
-      - path: ../mobile/src/main/assets/factory_curves_v3.tsv
-      - path: ../mobile/src/main/assets/factory_wire_v1.tsv
-      - path: ../mobile/src/main/assets/factory_slot_wire_v1.tsv
+          - "Resources/**"
+          - "Assets.xcassets"
+      - path: OpenHOYI/Resources
+        buildPhase: resources
+      - path: OpenHOYI/Assets.xcassets
+        buildPhase: resources
     info:
       path: OpenHOYI/Info.plist
       properties:

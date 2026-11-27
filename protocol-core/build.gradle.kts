@@ -8,12 +8,17 @@ kotlin {
     iosArm64()
     iosSimulatorArm64()
 
+    compilerOptions {
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
+
     sourceSets {
         commonMain {
             kotlin.srcDir("src/main/kotlin")
         }
         jvmTest {
             kotlin.srcDir("src/test/kotlin")
+            resources.srcDir("src/test/resources")
         }
     }
 }

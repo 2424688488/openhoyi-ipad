@@ -342,10 +342,18 @@ final class OpenHoyiBleCentral: NSObject, CBCentralManagerDelegate {
         rssi RSSI: NSNumber
     ) {
         let localName = advertisementData[CBAdvertisementDataLocalNameKey] as? String
-        let displayName = IosScaleClassifier.shared.discoveryName(deviceName: peripheral.name, localName: localName)
+        let advUuids = (advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID])?.map(\.normalized128BitUUID) ?? []
+        let hasCoffeeUuid = advUuids.contains { IosScaleClassifier.shared.isCoffeeServiceUuid(uuid128Lower: $0) }
+        let uuidScaleProto = advUuids.compactMap { IosScaleClassifier.shared.protocolIdForServiceUuid(uuid128Lower: $0) }.first
+
+        var displayName = IosScaleClassifier.shared.discoveryName(deviceName: peripheral.name, localName: localName)
+        if displayName.isEmpty {
+            if hasCoffeeUuid { displayName = "HOYI" }
+            else if uuidScaleProto != nil { displayName = "BOOKOO Scale" }
+        }
         guard !displayName.isEmpty else { return }
-        let isCoffee = IosScaleClassifier.shared.isCoffeeMachine(name: displayName)
-        let scaleProtocol = IosScaleClassifier.shared.protocolId(name: displayName)
+        let isCoffee = hasCoffeeUuid || IosScaleClassifier.shared.isCoffeeMachine(name: displayName)
+        let scaleProtocol = IosScaleClassifier.shared.protocolId(name: displayName) ?? uuidScaleProto
         guard isCoffee || scaleProtocol != nil else { return }
 
         let id = peripheral.identifier.uuidString

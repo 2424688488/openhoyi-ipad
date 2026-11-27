@@ -8,6 +8,7 @@ import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
 import platform.Foundation.NSData
 import platform.Foundation.NSProcessInfo
+import platform.Foundation.NSUserDefaults
 import platform.Foundation.create
 import platform.posix.memcpy
 
@@ -51,7 +52,7 @@ interface IosGattTransport {
     fun close(generation: Long)
 }
 
-/** Implemented in Swift to receive live protocol, telemetry, and state events on main thread. */
+/** Implemented in Swift to receive live protocol, ExtractionController, tare, preheat, and passive shot events. */
 interface IosBridgeListener {
     fun onCoffeeStateChanged(stateName: String, firmware: String?, failureReason: String?)
     fun onScaleStateChanged(stateName: String, protocolId: String?)
@@ -60,6 +61,16 @@ interface IosBridgeListener {
     fun onExtractionTelemetry(telemetry: ExtractionTelemetry)
     fun onWeeklySleepSchedule(schedule: WeeklySleepSchedule)
     fun onScaleObservation(observation: ScaleObservation)
+    fun onExtractionStateChanged(
+        stateName: String,
+        stopReason: String?,
+        baselineHundredthsGram: Int,
+        hasBaseline: Boolean,
+        outcomeUnknown: Boolean,
+    )
+    fun onPassiveShotEvent(eventName: String, telemetry: ExtractionTelemetry?)
+    fun onTareStateChanged(stateName: String)
+    fun onPreheatStateChanged(stateName: String, targetC: Int)
     fun onDiagnostic(message: String)
 }
 
@@ -80,6 +91,9 @@ object IosByteCodec {
             NSData.create(bytes = pinned.addressOf(0), length = bytes.size.toULong())
         }
     }
+
+    fun encodeStartHex(parameters: StartParameters): String? =
+        runCatching { CoffeeCommands.start(parameters).frame.hex() }.getOrNull()
 }
 
 object IosScaleClassifier {
@@ -95,6 +109,14 @@ object IosScaleClassifier {
     }
 
     fun isCoffeeMachine(name: String): Boolean = name.contains("HOYI", ignoreCase = true)
+
+    fun isCoffeeServiceUuid(uuid128Lower: String): Boolean =
+        uuid128Lower.equals(KnownGatt.coffeeWrite.service, ignoreCase = true)
+
+    fun protocolIdForServiceUuid(uuid128Lower: String): String? = when (uuid128Lower.lowercase()) {
+        KnownGatt.bookooWrite.service -> BookooScaleProtocolAdapter.id
+        else -> null
+    }
 
     fun protocolId(name: String): String? {
         val normalized = name.lowercase().replace(Regex("[-_\\s]+"), " ").trim()
@@ -146,17 +168,50 @@ private class TransportAdapter(private val transport: IosGattTransport) : GattDr
     override fun close(generation: Long) = transport.close(generation)
 }
 
+private class UserDefaultsTareStorage : StandaloneTare.Storage {
+    private val key = "openhoyi.ios.standaloneTarePending"
+    override fun read(): Boolean = NSUserDefaults.standardUserDefaults.boolForKey(key)
+    override fun write(pending: Boolean): Boolean {
+        NSUserDefaults.standardUserDefaults.setBool(pending, forKey = key)
+        return true
+    }
+}
+
+private class DynamicIosScaleControl(
+    private val current: () -> ScaleControl?,
+    private val tareUnresolved: () -> Boolean,
+) : ScaleControl {
+    override val ready: Boolean get() = current()?.ready == true
+    override val startAllowed: Boolean get() = !tareUnresolved()
+    override val capabilities: ScaleCapabilities
+        get() = current()?.capabilities ?: ScaleCapabilities(weight = false)
+
+    override fun tare(beforeDispatch: () -> Boolean, done: (OperationResult) -> Unit) {
+        val delegate = current()
+        if (delegate == null) {
+            done(OperationResult.Failed("电子秤未连接"))
+            return
+        }
+        delegate.tare(beforeDispatch, done)
+    }
+}
+
 /**
- * Main-thread bridge owning OpenHOYI's real DeviceSession state machines for both
- * the HOYI espresso machine and BLE coffee scales.
+ * Full upstream OpenHOYI KMP session & extraction coordinator for iPadOS:
+ * - DeviceSession (COFFEE + Scale) with CoffeeFirmwareProfiles (1.1.3..1.1.6)
+ * - ExtractionController + CoffeeSessionControl + ScaleSessionControl + StandaloneTare
+ * - PassiveShotDetector (machine manual lever extraction)
+ * - BrewPreparation (studio temperature wait / cancel)
  */
 class IosDeviceBridge(
     coffeeTransport: IosGattTransport,
     private val scaleTransport: IosGattTransport,
     private val listener: IosBridgeListener,
     legacyVerifiedStartFrames: Set<String> = emptySet(),
+    persistTareState: Boolean = true,
+    clockOverrideMs: (() -> Long)? = null,
 ) {
-    private val monotonicMs: () -> Long = {
+    private val monotonicMs: () -> Long = clockOverrideMs ?: {
         (NSProcessInfo.processInfo.systemUptime * 1000.0).toLong()
     }
 
@@ -166,11 +221,33 @@ class IosDeviceBridge(
         private set
     var latestSettings: Settings? = null
         private set
+    var latestIdle: IdleTelemetry? = null
+        private set
+    var latestIdleAtMs: Long = -1L
+        private set
+
+    private var coffeeSampleSerial: Long = 0L
+    private var scaleSampleSerial: Long = 0L
+
+    private val standaloneTare: StandaloneTare = if (persistTareState) {
+        StandaloneTare(UserDefaultsTareStorage(), monotonicMs)
+    } else {
+        StandaloneTare(clock = monotonicMs)
+    }
+    private val passiveDetector = PassiveShotDetector()
+    private val brewPrep = BrewPreparation()
 
     private lateinit var coffeeSession: DeviceSession
-
+    private lateinit var coffeeControl: CoffeeSessionControl
     private var activeScaleProtocolId: String = BookooScaleProtocolAdapter.id
     private lateinit var scaleSession: DeviceSession
+    private lateinit var scaleSessionControl: ScaleSessionControl
+    private lateinit var extraction: ExtractionController
+
+    private var lastReportedExtState: ExtractionState = ExtractionState.IDLE
+    private var lastReportedStopReason: String? = null
+    private var lastReportedTareState: StandaloneTare.State = standaloneTare.state
+    private var lastReportedPreheatState: BrewPreparation.State = brewPrep.state
 
     init {
         coffeeSession = DeviceSession(
@@ -178,17 +255,56 @@ class IosDeviceBridge(
             driver = TransportAdapter(coffeeTransport),
             clock = monotonicMs,
             stateChanged = { state ->
-                val fw = coffeeSession.observedFirmware?.let { "${it.major}.${it.minor}.${it.patch}" }
+                if (state != DeviceState.READY) {
+                    val discEvt = passiveDetector.disconnected()
+                    if (discEvt != null) listener.onPassiveShotEvent("INTERRUPTED", null)
+                    brewPrep.disconnected()
+                    publishPreheatIfChanged()
+                }
+                val fw = coffeeSession.observedFirmware?.toString()
                 listener.onCoffeeStateChanged(state.name, fw, coffeeSession.lastFailure?.name)
+                publishExtractionIfChanged()
             },
-            coffeeFrame = { frame, _ ->
+            coffeeFrame = { frame, atMs ->
+                coffeeSampleSerial++
+                extraction.machineFrame(frame, atMs)
+                val appBusy = extraction.state in setOf(
+                    ExtractionState.STARTING,
+                    ExtractionState.RUNNING,
+                    ExtractionState.STOP_REQUESTED,
+                )
+                for (evt in passiveDetector.observe(frame, atMs, appBusy)) {
+                    when (evt) {
+                        is PassiveShotDetector.Event.Started -> listener.onPassiveShotEvent("STARTED", evt.second.frame)
+                        is PassiveShotDetector.Event.Point -> listener.onPassiveShotEvent("POINT", evt.value.frame)
+                        PassiveShotDetector.Event.Committed -> listener.onPassiveShotEvent("COMMITTED", null)
+                        PassiveShotDetector.Event.Ended -> listener.onPassiveShotEvent("ENDED", null)
+                        PassiveShotDetector.Event.Interrupted -> listener.onPassiveShotEvent("INTERRUPTED", null)
+                    }
+                }
                 when (frame) {
                     is Settings -> {
                         latestSettings = frame
                         listener.onSettings(frame)
                     }
-                    is IdleTelemetry -> listener.onIdleTelemetry(frame)
-                    is ExtractionTelemetry -> listener.onExtractionTelemetry(frame)
+                    is IdleTelemetry -> {
+                        latestIdle = frame
+                        latestIdleAtMs = atMs
+                        val compTenths = latestSettings?.brewCompensationTenthsC ?: 0
+                        val corrected = BrewPreparation.correctedTemperature(
+                            frame.brewTemperatureHundredthsC,
+                            compTenths,
+                        )
+                        brewPrep.observe(coffeeSampleSerial, corrected)
+                        if (brewPrep.state == BrewPreparation.State.CANCEL_WRITTEN) {
+                            brewPrep.consumed()
+                        }
+                        publishPreheatIfChanged()
+                        listener.onIdleTelemetry(frame)
+                    }
+                    is ExtractionTelemetry -> {
+                        listener.onExtractionTelemetry(frame)
+                    }
                     is SleepPart -> {
                         if (frame.firstDaySundayIndex == 0) sleepPartFirst = frame
                         else if (frame.firstDaySundayIndex == 4) sleepPartSecond = frame
@@ -198,14 +314,22 @@ class IosDeviceBridge(
                         }
                     }
                 }
+                publishExtractionIfChanged()
             },
             diagnostic = { listener.onDiagnostic("[coffee] $it") },
             legacyVerifiedStartFrames = legacyVerifiedStartFrames,
             customPressureStartPermit = { params -> CustomPressureStartPolicy.permits(params) },
             customCurveStartPermit = { params -> CustomCurveStartPolicy.permits(params) },
+            synchronizationRefreshPermit = {
+                !DeviceConnectionGate.unsettled(extraction.state) && !passiveDetector.active
+            },
             trackCoffeeDelivery = true,
         )
+        coffeeControl = CoffeeSessionControl(coffeeSession)
         scaleSession = createScaleSession(BookooScaleProtocolAdapter)
+        scaleSessionControl = ScaleSessionControl(scaleSession, standaloneTare) { scaleSampleSerial }
+        val dynamicScale = DynamicIosScaleControl({ scaleSessionControl }, { standaloneTare.unresolved })
+        extraction = ExtractionController(coffeeControl, dynamicScale, monotonicMs) { scaleSampleSerial }
     }
 
     private fun adapterForId(protocolId: String): ScaleProtocolAdapter {
@@ -221,17 +345,82 @@ class IosDeviceBridge(
             driver = TransportAdapter(scaleTransport),
             clock = monotonicMs,
             stateChanged = { state ->
+                if (state != DeviceState.READY) {
+                    standaloneTare.disconnected()
+                    if (::extraction.isInitialized) extraction.scaleDisconnected()
+                    publishTareIfChanged()
+                    if (::extraction.isInitialized) publishExtractionIfChanged()
+                }
                 listener.onScaleStateChanged(state.name, activeScaleProtocolId)
             },
             diagnostic = { listener.onDiagnostic("[scale:${adapter.id}] $it") },
             scaleAdapter = adapter,
-            scaleObservation = { obs -> listener.onScaleObservation(obs) },
+            scaleObservation = { obs ->
+                if (obs.evidence in setOf(ScaleEvidence.VERIFIED_TRANSPORT, ScaleEvidence.DOCUMENTED_TRANSPORT) &&
+                    obs.capabilities.weight && obs.capabilities.tare
+                ) {
+                    standaloneTare.sample(++scaleSampleSerial, obs.hundredthsGram, obs.receivedAtMs)
+                } else {
+                    ++scaleSampleSerial
+                }
+                extraction.weight(obs)
+                publishTareIfChanged()
+                publishExtractionIfChanged()
+                listener.onScaleObservation(obs)
+            },
         )
     }
+
+    private fun publishExtractionIfChanged() {
+        if (!::extraction.isInitialized) return
+        val st = extraction.state
+        val reason = extraction.stopReason?.name
+        if (st != lastReportedExtState || reason != lastReportedStopReason) {
+            lastReportedExtState = st
+            lastReportedStopReason = reason
+            val baseline = extraction.displayTareBaseline
+            listener.onExtractionStateChanged(
+                stateName = st.name,
+                stopReason = reason,
+                baselineHundredthsGram = baseline?.baselineHundredthsGram ?: 0,
+                hasBaseline = baseline != null,
+                outcomeUnknown = extraction.displayOutcomeWasUnknown,
+            )
+        }
+    }
+
+    private fun publishTareIfChanged() {
+        val st = standaloneTare.state
+        if (st != lastReportedTareState) {
+            lastReportedTareState = st
+            listener.onTareStateChanged(st.name)
+        }
+    }
+
+    private fun publishPreheatIfChanged() {
+        val st = brewPrep.state
+        if (st != lastReportedPreheatState) {
+            lastReportedPreheatState = st
+            listener.onPreheatStateChanged(st.name, brewPrep.targetC ?: 0)
+        }
+    }
+
+    val scaleSupportsTargetWeight: Boolean
+        get() = scaleSession.state == DeviceState.READY &&
+            scaleSession.scaleCapabilities.supportsTargetWeight &&
+            scaleSession.scaleCapabilities.tare
+
+    val scaleSupportsTare: Boolean
+        get() = scaleSession.state == DeviceState.READY && scaleSession.scaleCapabilities.tare
+
+    val tareStateName: String
+        get() = standaloneTare.state.name
 
     fun connectCoffee(address: String, password6Digits: String) {
         sleepPartFirst = null
         sleepPartSecond = null
+        latestIdle = null
+        latestIdleAtMs = -1L
         val auth = CoffeeAuthentication(currentPlatformDateTime(), password6Digits)
         coffeeSession.connect(address, auth)
     }
@@ -245,6 +434,7 @@ class IosDeviceBridge(
         if (adapter.id != activeScaleProtocolId) {
             scaleSession.disconnect()
             scaleSession = createScaleSession(adapter)
+            scaleSessionControl = ScaleSessionControl(scaleSession, standaloneTare) { scaleSampleSerial }
         }
         scaleSession.connect(address, null)
     }
@@ -256,6 +446,10 @@ class IosDeviceBridge(
     fun tick() {
         coffeeSession.tick()
         scaleSession.tick()
+        standaloneTare.tick()
+        extraction.tick()
+        publishTareIfChanged()
+        publishExtractionIfChanged()
     }
 
     fun onCoffeeComplete(
@@ -266,10 +460,12 @@ class IosDeviceBridge(
         characteristics: List<IosCharacteristicInfo>,
     ) {
         coffeeSession.onComplete(generation, token, toResult(success, reason, characteristics))
+        publishExtractionIfChanged()
     }
 
     fun onCoffeeDisconnected(generation: Long, reason: String) {
         coffeeSession.onDisconnected(generation, reason)
+        publishExtractionIfChanged()
     }
 
     fun onCoffeeNotification(generation: Long, serviceUuid: String, characteristicUuid: String, data: NSData) {
@@ -289,10 +485,14 @@ class IosDeviceBridge(
         characteristics: List<IosCharacteristicInfo>,
     ) {
         scaleSession.onComplete(generation, token, toResult(success, reason, characteristics))
+        publishTareIfChanged()
+        publishExtractionIfChanged()
     }
 
     fun onScaleDisconnected(generation: Long, reason: String) {
         scaleSession.onDisconnected(generation, reason)
+        publishTareIfChanged()
+        publishExtractionIfChanged()
     }
 
     fun onScaleNotification(generation: Long, serviceUuid: String, characteristicUuid: String, data: NSData) {
@@ -304,15 +504,126 @@ class IosDeviceBridge(
         )
     }
 
-    fun startExtraction(parameters: StartParameters, completion: (IosCommandResult) -> Unit) {
-        coffeeSession.yieldSettingsReadbackForStart()
-        coffeeSession.startExtraction(parameters) { res ->
+    /**
+     * Full upstream ExtractionController start path:
+     * - Checks coffee READY, firmware profile (1.1.3..1.1.6), fresh idle, non-sleeping, no blocking alarms,
+     *   verified/custom curve permit, and scale readiness/freshness when targetHundredthsGram > 0.
+     * - If targetHundredthsGram > 0, performs automatic preflight tare & waits for <= 0.50g before sending 0x02.
+     */
+    fun startManagedExtraction(
+        parameters: StartParameters,
+        targetHundredthsGram: Int,
+        compensationHundredthsGram: Int,
+    ): IosCommandResult {
+        if (coffeeSession.state == DeviceState.UNSUPPORTED) {
+            val fw = coffeeSession.observedFirmware?.toString() ?: "未知"
+            return IosCommandResult(false, "当前咖啡机固件 $fw 暂不在 OpenHOYI 支持控制档案（1.1.3–1.1.6）内")
+        }
+        if (coffeeSession.state != DeviceState.READY) {
+            return IosCommandResult(false, "咖啡机尚未就绪（当前状态：${coffeeSession.state.name}）")
+        }
+        if (passiveDetector.active) {
+            return IosCommandResult(false, "机器正在手动拨杆出水中，请等待停稳后再启动")
+        }
+        val idle = latestIdle
+        val now = monotonicMs()
+        if (idle == null || latestIdleAtMs < 0 || now - latestIdleAtMs > 3000) {
+            return IosCommandResult(false, "等待咖啡机回报新鲜待机状态（3 秒内）")
+        }
+        if (idle.sleepStateRaw != 0) {
+            return IosCommandResult(false, "咖啡机处于睡眠状态，请先唤醒机器")
+        }
+        if ((idle.alarmBits and 0xBFFF) != 0) {
+            return IosCommandResult(false, "咖啡机存在告警（0x${idle.alarmBits.toString(16).uppercase()}），请先检查机器")
+        }
+        if (standaloneTare.unresolved) {
+            return IosCommandResult(false, "电子秤上一次去皮结果未确认，请先连接电子秤并重新执行一次去皮确认归零")
+        }
+        if (targetHundredthsGram > 0 && !scaleSupportsTargetWeight) {
+            return IosCommandResult(
+                false,
+                "当前已选择按目标重量（${targetHundredthsGram / 100.0}g）自动停止，但支持联动的电子秤未就绪；请先连接电子秤，或明确切换为按水量结束模式",
+            )
+        }
+
+        if (!coffeeSession.yieldSettingsReadbackForStart()) {
+            return IosCommandResult(false, "正在等待上一条设置指令回读确认，请稍候重试")
+        }
+        if (brewPrep.state == BrewPreparation.State.READY && brewPrep.targetC == parameters.temperatureC) {
+            brewPrep.consumed()
+            publishPreheatIfChanged()
+        }
+
+        val accepted = extraction.start(parameters, targetHundredthsGram, compensationHundredthsGram) {
+            !passiveDetector.active && coffeeSession.state == DeviceState.READY
+        }
+        publishExtractionIfChanged()
+        return if (accepted) {
+            val msg = if (targetHundredthsGram > 0) {
+                "已进入预去皮与目标重量联动启动（目标 ${targetHundredthsGram / 100.0}g）"
+            } else {
+                "已通过安全门禁并提交开始萃取指令"
+            }
+            IosCommandResult(true, msg)
+        } else {
+            IosCommandResult(false, "启动未通过安全门禁（请检查配方许可、秤读数新鲜度或当前萃取状态）")
+        }
+    }
+
+    /** Stops active ExtractionController shot, or falls back to direct urgent stop frame on fallbackSlot. */
+    fun stopManagedExtraction(fallbackSlot: Int, completion: (IosCommandResult) -> Unit) {
+        if (extraction.state in setOf(
+                ExtractionState.STARTING,
+                ExtractionState.RUNNING,
+                ExtractionState.OUTCOME_UNKNOWN,
+            )
+        ) {
+            extraction.manualStop()
+            publishExtractionIfChanged()
+            completion(IosCommandResult(true, "已向咖啡机发送紧急停止指令"))
+            return
+        }
+        coffeeSession.stopExtraction(fallbackSlot) { res ->
+            publishExtractionIfChanged()
             completion(IosCommandResult(res is OperationResult.Success, resultMessage(res)))
         }
     }
 
-    fun stopExtraction(slot: Int, completion: (IosCommandResult) -> Unit) {
-        coffeeSession.stopExtraction(slot) { res ->
+    fun startStudioPreheat(profileId: String, targetC: Int, completion: (IosCommandResult) -> Unit) {
+        val settings = latestSettings
+        if (settings == null || (settings.flags and 0x04) == 0) {
+            completion(IosCommandResult(false, "温度预热仅在「工作室模式」下可用"))
+            return
+        }
+        val token = brewPrep.begin(profileId, targetC)
+        if (token == null) {
+            completion(IosCommandResult(false, "当前已有进行中或未确认的预热任务"))
+            return
+        }
+        publishPreheatIfChanged()
+        coffeeSession.setBrewWait(targetC, { brewPrep.permitsWrite(token, targetC) }) { res ->
+            brewPrep.written(token, res, coffeeSampleSerial)
+            publishPreheatIfChanged()
+            completion(IosCommandResult(res is OperationResult.Success, resultMessage(res)))
+        }
+    }
+
+    fun cancelStudioPreheat(completion: (IosCommandResult) -> Unit) {
+        val token = brewPrep.beginCancel()
+        if (token == null) {
+            completion(IosCommandResult(false, "当前没有可取消的预热任务"))
+            return
+        }
+        publishPreheatIfChanged()
+        coffeeSession.setBrewWait(0, { brewPrep.permitsCancelWrite(token, passiveDetector.active) }) { res ->
+            brewPrep.cancelled(token, res)
+            publishPreheatIfChanged()
+            completion(IosCommandResult(res is OperationResult.Success, resultMessage(res)))
+        }
+    }
+
+    fun writeStoredLeverRecipe(parameters: StartParameters, completion: (IosCommandResult) -> Unit) {
+        coffeeSession.writeStoredLeverRecipe(parameters, { !passiveDetector.active }) { res ->
             completion(IosCommandResult(res is OperationResult.Success, resultMessage(res)))
         }
     }
@@ -375,7 +686,14 @@ class IosDeviceBridge(
     }
 
     fun tareScale(completion: (IosCommandResult) -> Unit) {
-        scaleSession.tare({ true }) { res ->
+        if (extraction.state in setOf(ExtractionState.STARTING, ExtractionState.RUNNING, ExtractionState.STOP_REQUESTED) ||
+            passiveDetector.active
+        ) {
+            completion(IosCommandResult(false, "萃取进行中禁止手动去皮"))
+            return
+        }
+        scaleSessionControl.tare({ !passiveDetector.active }) { res ->
+            publishTareIfChanged()
             completion(IosCommandResult(res is OperationResult.Success, resultMessage(res)))
         }
     }

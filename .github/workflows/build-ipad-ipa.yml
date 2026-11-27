@@ -8,6 +8,7 @@ on:
       - "device-session/**"
       - "shared-ios/**"
       - "iosApp/**"
+      - "docs/ipad-pro/**"
       - ".github/workflows/build-ipad-ipa.yml"
 
 jobs:
@@ -31,7 +32,7 @@ jobs:
       - name: Verify KMP Core Protocol & Session JVM Tests
         run: ./gradlew :protocol-core:jvmTest :device-session:jvmTest
 
-      - name: Verify KMP iOS Runtime Smoke Tests (iOS Simulator arm64)
+      - name: Verify KMP iOS Runtime & Extraction Gate Regression Tests (iOS Simulator arm64)
         run: ./gradlew :shared-ios:iosSimulatorArm64Test
 
       - name: Build OpenHoyiCore KMP Release XCFramework
@@ -43,7 +44,7 @@ jobs:
           cd iosApp
           xcodegen generate
 
-      - name: Simulator Launch Smoke Test (Catch Any Launch Crash Before Packaging IPA)
+      - name: Simulator Launch Smoke Test & 12.9/13-inch iPad Pro Graphical Screenshots
         run: |
           SIM_UDID=$(xcrun simctl list devices available -j | python3 -c "
           import json, sys
@@ -52,16 +53,17 @@ jobs:
           for rt, devs in sorted(data.items(), reverse=True):
               if 'iOS' not in rt: continue
               for d in devs:
-                  if d.get('isAvailable') and 'iPad Pro' in d.get('name', ''):
+                  name = d.get('name', '')
+                  if d.get('isAvailable') and ('12.9' in name or '13-inch' in name) and 'iPad Pro' in name:
                       candidates.append(d['udid'])
               if not candidates:
                   for d in devs:
-                      if d.get('isAvailable') and 'iPad' in d.get('name', ''):
+                      if d.get('isAvailable') and 'iPad Pro' in d.get('name', ''):
                           candidates.append(d['udid'])
               if candidates: break
           print(candidates[0] if candidates else '')
           ")
-          echo "Using Simulator UDID: $SIM_UDID"
+          echo "Using iPad Pro Simulator UDID: $SIM_UDID"
           test -n "$SIM_UDID"
           xcrun simctl boot "$SIM_UDID" || true
           xcrun simctl bootstatus "$SIM_UDID" -b
@@ -76,21 +78,31 @@ jobs:
             build
           SIM_APP="iosApp/build/SimDerivedData/Build/Products/Debug-iphonesimulator/OpenHOYI.app"
           xcrun simctl install "$SIM_UDID" "$SIM_APP"
+
+          # 1. Cold normal launch smoke test (no demo flag)
           LAUNCH_OUT=$(xcrun simctl launch "$SIM_UDID" io.openhoyi.ipad)
-          echo "Launched: $LAUNCH_OUT"
+          echo "Cold Launched: $LAUNCH_OUT"
           APP_PID=$(echo "$LAUNCH_OUT" | awk '{print $2}')
-          sleep 6
-          if ps -p "$APP_PID" > /dev/null 2>&1; then
-            echo "SUCCESS: OpenHOYI stayed alive on iPad Simulator (PID $APP_PID)!"
-          else
-            echo "ERROR: OpenHOYI crashed shortly after launch! Checking DiagnosticReports..."
-            ls -lt ~/Library/Logs/DiagnosticReports/ | head -n 20 || true
+          sleep 5
+          if ! ps -p "$APP_PID" > /dev/null 2>&1; then
+            echo "ERROR: OpenHOYI crashed on cold launch!"
             for f in ~/Library/Logs/DiagnosticReports/OpenHOYI*.ips; do
               [ -f "$f" ] && echo "=== $f ===" && head -n 120 "$f"
             done
             exit 1
           fi
           xcrun simctl terminate "$SIM_UDID" io.openhoyi.ipad || true
+
+          # 2. Capture representative 12.9"/13" iPad Pro landscape graphical UI screenshots
+          mkdir -p dist/screenshots
+          for MODE in home lever extract curves beans history scale settings dark; do
+            echo "Capturing screenshot for mode: $MODE"
+            SIMCTL_CHILD_OPENHOYI_SCREENSHOT_MODE="$MODE" xcrun simctl launch "$SIM_UDID" io.openhoyi.ipad
+            sleep 3
+            xcrun simctl io "$SIM_UDID" screenshot "dist/screenshots/ipad-pro-${MODE}.png"
+            xcrun simctl terminate "$SIM_UDID" io.openhoyi.ipad || true
+          done
+          ls -lh dist/screenshots/
           xcrun simctl shutdown "$SIM_UDID" || true
 
       - name: Build Unsigned iOS/iPadOS App (arm64)
@@ -116,25 +128,30 @@ jobs:
           test -f "$APP_PATH/factory_curves_v3.tsv"
           test -f "$APP_PATH/factory_wire_v1.tsv"
           test -f "$APP_PATH/factory_slot_wire_v1.tsv"
-          # Apply official Apple ad-hoc codesign so the arm64 Mach-O has a valid,
-          # page-aligned LC_CODE_SIGNATURE load command before Esign (zsign) re-signs it.
+          test -f "$APP_PATH/Assets.car"
+          test -f "$APP_PATH/1.mp3" || test -f "$APP_PATH/brew-feedback/1.mp3"
           codesign --force --deep --sign - --timestamp=none "$APP_PATH"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
           echo "=== Mach-O Dependencies & Load Commands ==="
           otool -L "$APP_PATH/OpenHOYI"
           otool -l "$APP_PATH/OpenHOYI" | grep -A 4 -E "LC_BUILD_VERSION|LC_CODE_SIGNATURE|LC_ENCRYPTION_INFO_64"
-          echo "=== Compiled Info.plist ==="
-          plutil -p "$APP_PATH/Info.plist"
           mkdir -p dist/Payload
           cp -R "$APP_PATH" dist/Payload/OpenHOYI.app
           cd dist
-          zip -r -y OpenHOYI-iPadPro-12.9-unsigned.ipa Payload
-          unzip -l OpenHOYI-iPadPro-12.9-unsigned.ipa
-          ls -lh OpenHOYI-iPadPro-12.9-unsigned.ipa
+          zip -r -y OpenHOYI-iPadPro-12.9-graphical-candidate.ipa Payload
+          unzip -l OpenHOYI-iPadPro-12.9-graphical-candidate.ipa | head -n 60
+          ls -lh OpenHOYI-iPadPro-12.9-graphical-candidate.ipa
 
-      - name: Upload Unsigned IPA Artifact
+      - name: Upload iPad Pro Graphical Screenshots
         uses: actions/upload-artifact@v4
         with:
-          name: OpenHOYI-iPadPro-12.9-unsigned-ipa
-          path: dist/OpenHOYI-iPadPro-12.9-unsigned.ipa
+          name: OpenHOYI-iPadPro-12.9-screenshots
+          path: dist/screenshots/*.png
+          retention-days: 30
+
+      - name: Upload Candidate Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenHOYI-iPadPro-12.9-graphical-candidate-ipa
+          path: dist/OpenHOYI-iPadPro-12.9-graphical-candidate.ipa
           retention-days: 30

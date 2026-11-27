@@ -1,21 +1,66 @@
 import Foundation
 import SwiftUI
 import CoreBluetooth
+import CryptoKit
 import OpenHoyiCore
+
+enum NavTab: String, CaseIterable, Identifiable {
+    case home, extract, curves, history, beans, scale, ai, settings
+    var id: String { rawValue }
+
+    func title(_ en: Bool) -> String {
+        switch self {
+        case .home: return en ? "Home" : "首页"
+        case .extract: return en ? "Brew" : "萃取"
+        case .curves: return en ? "Curves" : "曲线"
+        case .history: return en ? "History" : "历史"
+        case .beans: return en ? "Beans" : "豆子"
+        case .scale: return en ? "Scale" : "电子秤"
+        case .ai: return "HOYI.AI"
+        case .settings: return en ? "Settings" : "设置"
+        }
+    }
+
+    var systemIcon: String {
+        switch self {
+        case .home: return "house"
+        case .extract: return "play.circle"
+        case .curves: return "waveform.path.ecg"
+        case .history: return "list.bullet.rectangle.portrait"
+        case .beans: return "circle.circle"
+        case .scale: return "scalemass"
+        case .ai: return "sparkles"
+        case .settings: return "gearshape"
+        }
+    }
+}
 
 @MainActor
 final class OpenHoyiStore: ObservableObject {
-    // MARK: - BLE & Session State
-    @Published var bluetoothStateText: String = "初始化中"
+    // MARK: - Navigation & Global UI
+    @Published var selectedTab: NavTab = .home
+    @Published var showLeverPopover: Bool = false
+    @Published var showBleSheet: Bool = false
+    @Published var lastBannerMessage: String? = nil
+
+    // MARK: - BLE, Remembered Auto-Reconnect & Session State
+    @Published var bluetoothStateText: String = "未初始化"
     @Published var isScanning: Bool = false
     @Published var discoveredDevices: [DiscoveredBleDevice] = []
     @Published var coffeeState: String = "DISCONNECTED"
+    @Published var coffeeFailureReason: String? = nil
     @Published var scaleState: String = "DISCONNECTED"
     @Published var connectedScaleProtocol: String? = nil
-    @Published var coffeePassword: String = "000000"
-    @Published var lastBannerMessage: String? = nil
+    @Published var coffeePassword: String = ""
+    @Published var rememberedCoffeeId: String? = nil
+    @Published var rememberedCoffeeName: String? = nil
+    @Published var rememberedScaleId: String? = nil
+    @Published var rememberedScaleProto: String? = nil
+    private var manualCoffeeDisconnect = false
+    private var manualScaleDisconnect = false
+    private var lastAutoReconnectAttempt: Date = .distantPast
 
-    // MARK: - Live Telemetry
+    // MARK: - Live Telemetry & Freshness Timestamps
     @Published var brewTempC: Double = 0.0
     @Published var steamTempC: Double = 0.0
     @Published var brewPressureBar: Double = 0.0
@@ -26,20 +71,38 @@ final class OpenHoyiStore: ObservableObject {
     @Published var scaleFlowGS: Double = 0.0
     @Published var scaleBattery: Int? = nil
     @Published var elapsedSec: Double = 0.0
-    @Published var isExtracting: Bool = false
     @Published var valveOpen: Bool = false
+    @Published var sleepStateRaw: Int = 0
     @Published var alarmBits: Int = 0
     @Published var liveSamples: [ExtractionSample] = []
+    @Published var scaleWeightTrend: [(t: Date, g: Double)] = []
+    @Published var lastIdleAt: Date? = nil
+    @Published var lastSettingsAt: Date? = nil
+    @Published var lastScaleAt: Date? = nil
+
+    // MARK: - ExtractionController, Tare, Preheat, Passive Shot & Write Recovery
+    @Published var extractionState: String = "IDLE"
+    @Published var extractionStopReason: String? = nil
+    @Published var confirmedTareBaselineG: Double? = nil
+    @Published var outcomeWasUnknown: Bool = false
+    @Published var passiveManualActive: Bool = false
+    @Published var tareStateName: String = "IDLE"
+    @Published var preheatStateName: String = "IDLE"
+    @Published var preheatTargetC: Int = 0
+    @Published var scaleAutoTimerText: String = "随萃取自动计时"
+    @Published var pendingMachineWrites: [PendingMachineWrite] = []
 
     // MARK: - Machine Settings & Sleep Schedule
     @Published var machineSettings = MachineSettingsSnapshot()
     @Published var weeklySleepDays: [SleepDayEditorItem] = SleepDayEditorItem.defaultWeek()
+    @Published var hasFullWeeklySleepReadback: Bool = false
 
     // MARK: - Curves, Quick Slots & History
     @Published var factoryCurves: [HoyiCurve] = []
     @Published var customCurves: [HoyiCurve] = []
     @Published var quickSlotIds: [String] = ["factory-v3-001", "factory-v3-002", "factory-v3-003", "factory-v3-004", "factory-v3-005"]
     @Published var activeCurveId: String = "factory-v3-001"
+    @Published var activeSlot: Int = 1
     @Published var history: [ExtractionRecord] = []
     @Published var legacyHistory: [LegacyShotRecord] = []
     @Published var legacyCurves: LegacyCurveBundle? = nil
@@ -68,10 +131,71 @@ final class OpenHoyiStore: ObservableObject {
     private var demoTickCount: Int = 0
     private var activeShotStart: Date?
 
+    var isEn: Bool { appearance.language == .en }
+    var fontScale: CGFloat { appearance.fontScale.factor }
     var allCurves: [HoyiCurve] { factoryCurves + customCurves }
     var activeCurve: HoyiCurve? { allCurves.first { $0.id == activeCurveId } ?? factoryCurves.first }
     var isCoffeeReady: Bool { coffeeState == "READY" || demoModeEnabled }
     var isScaleReady: Bool { scaleState == "READY" || demoModeEnabled }
+    var isExtracting: Bool {
+        ["STARTING", "RUNNING", "STOP_REQUESTED"].contains(extractionState) || passiveManualActive
+    }
+    var hasUnresolvedMachineWrite: Bool {
+        pendingMachineWrites.contains { $0.state == .unknown }
+    }
+
+    func tr(_ zh: String, _ en: String) -> String { isEn ? en : zh }
+
+    func tokens(colorScheme: ColorScheme) -> OhThemeTokens {
+        let dark = (appearance.colorMode == .dark) || (appearance.colorMode == .system && colorScheme == .dark)
+        return OhThemeTokens(
+            isDark: dark,
+            palette: appearance.palette,
+            hasPhotoBackdrop: appearance.background != .none
+        )
+    }
+
+    var isIdleFresh: Bool {
+        if demoModeEnabled { return true }
+        guard isCoffeeReady, let at = lastIdleAt else { return false }
+        return Date().timeIntervalSince(at) <= 3.2
+    }
+
+    var isSettingsFresh: Bool {
+        if demoModeEnabled { return true }
+        guard isCoffeeReady, let at = lastSettingsAt else { return false }
+        return Date().timeIntervalSince(at) <= 180.0
+    }
+
+    var isScaleFresh: Bool {
+        if demoModeEnabled { return true }
+        guard isScaleReady, let at = lastScaleAt else { return false }
+        return Date().timeIntervalSince(at) <= 1.8
+    }
+
+    var firmwareStatusLabel: String {
+        if demoModeEnabled { return tr("模拟运行 1.1.6 · 无真实蓝牙输出", "Simulated 1.1.6 · No BLE Output") }
+        let fw = machineSettings.firmwareText
+        switch coffeeState {
+        case "READY":
+            if fw == "1.1.3" { return tr("已连接 · 固件 1.1.3（已验证协议）", "Connected · FW 1.1.3") }
+            if ["1.1.4", "1.1.5", "1.1.6"].contains(fw) {
+                return tr("已连接 · 固件 \(fw)（静态协议支持，待实机核验）", "Connected · FW \(fw) (Protocol Supported)")
+            }
+            return tr("已连接 · 固件 \(fw)", "Connected · FW \(fw)")
+        case "UNSUPPORTED":
+            return tr("固件 \(fw.isEmpty ? "未知" : fw) · 暂不支持新版固件（控制已禁用）", "Unsupported Firmware \(fw) (Read-Only)")
+        case "CONNECTING", "DISCOVERING", "SUBSCRIBING", "INITIALIZING", "SYNCHRONIZING":
+            return tr("正在连接与同步（\(coffeeState)）", "Connecting (\(coffeeState))")
+        case "FAILED":
+            if coffeeFailureReason == "PROTOCOL_TIMEOUT" {
+                return tr("协议初始化超时 · 请检查密码或固件版本", "Protocol Timeout")
+            }
+            return tr("连接未完成（\(coffeeFailureReason ?? "请重试")）", "Connection Failed")
+        default:
+            return tr("未连接", "Disconnected")
+        }
+    }
 
     init() {
         factoryCurves = FactoryCurveLoader.loadBundledCurves()
@@ -87,11 +211,55 @@ final class OpenHoyiStore: ObservableObject {
             coffeeTransport: bleCentral.coffeeDriver,
             scaleTransport: bleCentral.scaleDriver,
             listener: proxy,
-            legacyVerifiedStartFrames: verifiedFrames
+            legacyVerifiedStartFrames: verifiedFrames,
+            persistTareState: true,
+            clockOverrideMs: nil
         )
+        self.tareStateName = bridge.tareStateName
 
         wireBleCallbacks()
         startSessionTicker()
+        applyLaunchScreenshotArgumentIfPresent()
+    }
+
+    private func applyLaunchScreenshotArgumentIfPresent() {
+        let env = ProcessInfo.processInfo.environment["OPENHOYI_SCREENSHOT_MODE"]
+        let arg = ProcessInfo.processInfo.arguments.first { $0.hasPrefix("--screen=") }?.replacingOccurrences(of: "--screen=", with: "")
+        guard let mode = env ?? arg, !mode.isEmpty else { return }
+        toggleDemoMode(true)
+        if beanBatches.isEmpty {
+            addBeanBatch(beanName: "埃塞俄比亚·耶加雪菲", roaster: "花魁烘焙工坊", initialGrams: 250, purchasedOn: Date().addingTimeInterval(-86400 * 6), roastedOn: Date().addingTimeInterval(-86400 * 10), openedOn: Date().addingTimeInterval(-86400 * 2), notes: "柑橘、茉莉花香、明亮果汁感")
+            addBeanBatch(beanName: "巴西·喜拉多日晒", roaster: "经典意式", initialGrams: 500, purchasedOn: Date().addingTimeInterval(-86400 * 12), roastedOn: Date().addingTimeInterval(-86400 * 15), openedOn: nil, notes: "坚果、黑巧、奶油醇厚")
+            if let first = beanBatches.first {
+                savePendingBeanDose(batch: first.batch, grams: 18.0)
+                confirmPendingBeanDose()
+            }
+        }
+        if history.isEmpty {
+            let demoSamples = (1...56).map { i -> ExtractionSample in
+                let t = Double(i) * 0.5
+                let p = t < 5 ? 2.6 : (t < 21 ? 9.0 : max(5.2, 9.0 - (t - 21) * 0.4))
+                let f = t < 5 ? 1.8 : 2.1
+                let w = max(0, (t - 4.5) * 1.55)
+                return ExtractionSample(elapsedSec: t, pressureBar: p, brewTempC: 93.0, machineFlowMlS: f, totalWaterMl: t * 2.0, scaleWeightG: w, scaleFlowGS: t < 5 ? 0 : 1.55)
+            }
+            history.append(ExtractionRecord(createdAt: Date().addingTimeInterval(-1800), curveId: "factory-v3-001", curveName: "Espresso 深烘", curveFingerprint: factoryCurves.first?.fingerprint, slot: 1, durationSec: 28, peakPressureBar: 9.1, avgTempC: 93.0, totalWaterMl: 58.0, finalWeightG: 36.2, rawEndScaleG: 36.2, tareBaselineConfirmed: true, samples: demoSamples, notes: "油脂绵密，甜感均衡"))
+        }
+        switch mode {
+        case "home": selectedTab = .home
+        case "dark": appearance.colorMode = .dark; selectedTab = .home
+        case "lever": selectedTab = .home; showLeverPopover = true
+        case "extract":
+            selectedTab = .extract
+            if let c = activeCurve { startDemoExtraction(curve: c, prefillMidShot: true) }
+        case "curves": selectedTab = .curves
+        case "beans": selectedTab = .beans
+        case "history": selectedTab = .history
+        case "scale": selectedTab = .scale
+        case "ai": selectedTab = .ai
+        case "settings": selectedTab = .settings
+        default: break
+        }
     }
 
     private func wireBleCallbacks() {
@@ -100,7 +268,7 @@ final class OpenHoyiStore: ObservableObject {
                 switch state {
                 case .poweredOn: self?.bluetoothStateText = "蓝牙已开启"
                 case .poweredOff: self?.bluetoothStateText = "蓝牙未开启"
-                case .unauthorized: self?.bluetoothStateText = "未授权蓝牙"
+                case .unauthorized: self?.bluetoothStateText = "未授权蓝牙权限"
                 case .unsupported: self?.bluetoothStateText = "设备不支持 BLE"
                 default: self?.bluetoothStateText = "蓝牙初始化中"
                 }
@@ -119,7 +287,6 @@ final class OpenHoyiStore: ObservableObject {
                 }
             }
         }
-
         bleCentral.coffeeDriver.onComplete = { [weak self] gen, token, ok, reason, chars in
             self?.bridge.onCoffeeComplete(generation: gen, token: token, success: ok, reason: reason, characteristics: chars)
         }
@@ -129,7 +296,6 @@ final class OpenHoyiStore: ObservableObject {
         bleCentral.coffeeDriver.onNotification = { [weak self] gen, svc, chr, data in
             self?.bridge.onCoffeeNotification(generation: gen, serviceUuid: svc, characteristicUuid: chr, data: data)
         }
-
         bleCentral.scaleDriver.onComplete = { [weak self] gen, token, ok, reason, chars in
             self?.bridge.onScaleComplete(generation: gen, token: token, success: ok, reason: reason, characteristics: chars)
         }
@@ -144,8 +310,33 @@ final class OpenHoyiStore: ObservableObject {
     private func startSessionTicker() {
         tickTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.bridge.tick()
+                guard let self else { return }
+                self.bridge.tick()
+                self.attemptAutoReconnectIfEligible()
             }
+        }
+    }
+
+    private func attemptAutoReconnectIfEligible() {
+        guard !demoModeEnabled, appearance.autoReconnectEnabled, !isExtracting else { return }
+        guard Date().timeIntervalSince(lastAutoReconnectAttempt) >= 12.0 else { return }
+        guard bleCentral.isPoweredOn else { return }
+
+        if !manualCoffeeDisconnect,
+           ["DISCONNECTED", "FAILED"].contains(coffeeState),
+           let cid = rememberedCoffeeId,
+           coffeePassword.filter(\.isNumber).count == 6,
+           bleCentral.resolvePeripheral(cid) != nil {
+            lastAutoReconnectAttempt = Date()
+            bridge.connectCoffee(address: cid, password6Digits: coffeePassword.filter(\.isNumber))
+        }
+        if !manualScaleDisconnect,
+           ["DISCONNECTED", "FAILED"].contains(scaleState),
+           let sid = rememberedScaleId,
+           let proto = rememberedScaleProto,
+           bleCentral.resolvePeripheral(sid) != nil {
+            lastAutoReconnectAttempt = Date()
+            bridge.connectScale(address: sid, protocolId: proto)
         }
     }
 
@@ -162,178 +353,328 @@ final class OpenHoyiStore: ObservableObject {
         appendDiagnostic("开始扫描 HOYI 咖啡机与蓝牙电子秤...")
     }
 
-    func stopScan() {
-        bleCentral.stopScan()
-    }
+    func stopScan() { bleCentral.stopScan() }
 
     func connectCoffee(device: DiscoveredBleDevice) {
         let digits = coffeePassword.filter(\.isNumber)
         guard digits.count == 6 else {
-            showBanner("请输入 6 位数字咖啡机密码")
+            showBanner(tr("请输入 6 位数字咖啡机密码", "Enter 6-digit machine password"))
             return
         }
+        manualCoffeeDisconnect = false
+        rememberedCoffeeName = device.name
         bleCentral.stopScan()
         appendDiagnostic("连接咖啡机: \(device.name) (\(device.id))")
         bridge.connectCoffee(address: device.id, password6Digits: digits)
     }
 
     func disconnectCoffee() {
+        manualCoffeeDisconnect = true
         bridge.disconnectCoffee()
     }
 
     func connectScale(device: DiscoveredBleDevice) {
         let proto = device.scaleProtocolId ?? "bookoo"
+        manualScaleDisconnect = false
         bleCentral.stopScan()
         appendDiagnostic("连接电子秤: \(device.name) [\(proto)]")
         bridge.connectScale(address: device.id, protocolId: proto)
     }
 
     func disconnectScale() {
+        manualScaleDisconnect = true
         bridge.disconnectScale()
     }
 
     func tareScale() {
         if demoModeEnabled {
             scaleWeightG = 0.0
-            showBanner("演示电子秤已去皮")
+            tareStateName = "CONFIRMED"
+            showBanner(tr("电子秤已归零", "Scale tared"))
             return
         }
         bridge.tareScale { [weak self] res in
             Task { @MainActor in
-                self?.showBanner(res.success ? "电子秤去皮指令已发送" : "去皮失败: \(res.message)")
+                self?.showBanner(res.success ? "已发送去皮指令，等待归零回读..." : "去皮未执行：\(res.message)")
             }
         }
     }
 
-    // MARK: - Extraction Controls
+    // MARK: - Pre-Start Gate Check & Real ExtractionController Start/Stop
 
-    func startExtraction(slot: Int = 7) {
-        guard let curve = activeCurve else { return }
-        if demoModeEnabled {
-            startDemoExtraction(curve: curve)
-            return
+    func startBlockReason(curve: HoyiCurve, useWeightMode: Bool) -> String? {
+        if isExtracting {
+            return tr("当前已有正在进行或待停止的萃取", "Extraction already active")
         }
+        if hasUnresolvedMachineWrite {
+            return tr("上一条机器设置写入结果未确认，请先在设置页核对机器状态", "Unresolved machine write — verify in Settings first")
+        }
+        if let pendingBean = pendingBeanDose, !pendingBean.confirmed {
+            return tr("已选择「本次用豆」但尚未确认扣减，请先在豆子页确认或取消", "Confirm or cancel pending bean dose first")
+        }
+        if demoModeEnabled { return nil }
+        if coffeeState == "UNSUPPORTED" {
+            return tr("当前固件 \(machineSettings.firmwareText) 暂不支持控制", "Firmware \(machineSettings.firmwareText) not supported for control")
+        }
+        if !isCoffeeReady {
+            return tr("请先连接咖啡机并等待状态就绪", "Connect coffee machine first")
+        }
+        if !isIdleFresh {
+            return tr("正在等待咖啡机回报新鲜待机状态", "Waiting for fresh idle telemetry")
+        }
+        if sleepStateRaw != 0 {
+            return tr("咖啡机处于休眠中，请先唤醒机器", "Wake up machine first")
+        }
+        if (alarmBits & 0xBFFF) != 0 {
+            return tr("咖啡机存在告警，请先检查机器", "Machine alarm active — check machine")
+        }
+        if tareStateName == "UNKNOWN" || tareStateName == "WRITING" || tareStateName == "WAITING_ZERO" {
+            return tr("电子秤上次去皮未确认归零，请先在电子秤页重新去皮", "Scale tare unconfirmed — re-tare first")
+        }
+        if useWeightMode && curve.weightTenthsGram > 0 {
+            if !bridge.scaleSupportsTargetWeight {
+                return tr("已选按目标重量停水，但支持联动的电子秤未就绪（请连接电子秤或切换为按水量结束）", "Scale not ready for target-weight stop")
+            }
+            if !isScaleFresh {
+                return tr("正在等待电子秤的新鲜重量读数", "Waiting for fresh scale reading")
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    func startExtraction(curve: HoyiCurve, slot: Int = 7, useWeightMode: Bool) -> Bool {
+        if let blocked = startBlockReason(curve: curve, useWeightMode: useWeightMode) {
+            showBanner(blocked)
+            return false
+        }
+        activeCurveId = curve.id
+        activeSlot = slot
+        persistState()
+
+        if demoModeEnabled {
+            startDemoExtraction(curve: curve, prefillMidShot: false)
+            selectedTab = .extract
+            return true
+        }
+
+        let targetHg = useWeightMode ? (curve.weightTenthsGram * 10) : 0
+        let compHg = useWeightMode ? (curve.weightCompensationTenthsGram * 10) : 0
+        let params = curve.toStartParameters(slot: slot, scaleConnected: useWeightMode && targetHg > 0)
+
         liveSamples.removeAll()
         activeShotStart = Date()
-        let params = curve.toStartParameters(slot: slot)
-        bridge.startExtraction(parameters: params) { [weak self] res in
-            Task { @MainActor in
-                if res.success {
-                    self?.isExtracting = true
-                    self?.showBanner("已发送萃取启动指令：\(curve.name)")
-                } else {
-                    self?.showBanner("启动被拦截或失败：\(res.message)")
-                }
-            }
+        let res = bridge.startManagedExtraction(
+            parameters: params,
+            targetHundredthsGram: Int32(targetHg),
+            compensationHundredthsGram: Int32(compHg)
+        )
+        if res.success {
+            selectedTab = .extract
+            showBanner(res.message)
+            return true
+        } else {
+            showBanner(res.message)
+            return false
         }
     }
 
-    func stopExtraction(slot: Int = 7) {
+    func stopExtraction() {
         if demoModeEnabled {
-            finishDemoExtraction()
+            finishDemoExtraction(manual: true)
             return
         }
-        bridge.stopExtraction(slot: Int32(slot)) { [weak self] res in
+        let slot = (1...5).contains(activeSlot) ? activeSlot : 7
+        bridge.stopManagedExtraction(fallbackSlot: Int32(slot)) { [weak self] res in
             Task { @MainActor in
+                self?.showBanner(res.success ? "已向咖啡机发送立即停止指令" : "停止反馈：\(res.message)")
+            }
+        }
+    }
+
+    func startStudioPreheat() {
+        guard let curve = activeCurve else { return }
+        if demoModeEnabled {
+            preheatStateName = "READY"
+            preheatTargetC = curve.temperatureC
+            showBanner("演示模式：已预热至 \(curve.temperatureC)°C")
+            return
+        }
+        bridge.startStudioPreheat(profileId: curve.id, targetC: Int32(curve.temperatureC)) { [weak self] res in
+            Task { @MainActor in
+                self?.showBanner(res.success ? "已启动工作室温度预热（目标 \(curve.temperatureC)°C）" : "预热未执行：\(res.message)")
+            }
+        }
+    }
+
+    func cancelStudioPreheat() {
+        if demoModeEnabled {
+            preheatStateName = "IDLE"
+            preheatTargetC = 0
+            return
+        }
+        bridge.cancelStudioPreheat { [weak self] res in
+            Task { @MainActor in
+                self?.showBanner(res.success ? "已发送取消预热指令，等待新鲜待机回读..." : "取消预热：\(res.message)")
+            }
+        }
+    }
+
+    // MARK: - Machine Settings Commands (With Durable Unknown-Write Tracking)
+
+    private func guardWriteReady() -> Bool {
+        if demoModeEnabled { return true }
+        if hasUnresolvedMachineWrite {
+            showBanner(tr("存在未确认的机器写入，请先在设置页核对机器状态后解除", "Resolve pending unknown write in Settings first"))
+            return false
+        }
+        if isExtracting {
+            showBanner(tr("萃取进行中，请先停止或等待结束", "Cannot change settings during extraction"))
+            return false
+        }
+        if !isCoffeeReady || !isIdleFresh {
+            showBanner(tr("请等待咖啡机连接并回报新鲜待机状态", "Wait for fresh machine idle state"))
+            return false
+        }
+        if sleepStateRaw != 0 || (alarmBits & 0xBFFF) != 0 {
+            showBanner(tr("请先唤醒机器或排除告警后再修改设置", "Wake machine / clear alarms first"))
+            return false
+        }
+        return true
+    }
+
+    private func trackMachineWrite(kind: String, summary: String, invoke: (@escaping (IosCommandResult) -> Void) -> Void) {
+        let rec = PendingMachineWrite(kind: kind, summary: summary, deviceId: rememberedCoffeeId ?? "coffee", state: .writing)
+        pendingMachineWrites.append(rec)
+        persistState()
+        invoke { [weak self] res in
+            Task { @MainActor in
+                guard let self else { return }
                 if res.success {
-                    self?.finalizeShotIfNeeded()
-                    self?.isExtracting = false
-                    self?.showBanner("已发送停止萃取指令")
+                    self.pendingMachineWrites.removeAll { $0.id == rec.id }
+                    self.persistState()
+                } else if res.message.contains("未知") || res.message.lowercased().contains("unknown") {
+                    if let idx = self.pendingMachineWrites.firstIndex(where: { $0.id == rec.id }) {
+                        self.pendingMachineWrites[idx].state = .unknown
+                    }
+                    self.persistState()
+                    self.showBanner("指令结果未确认，请核对机器实际状态（不会自动重发）")
                 } else {
-                    self?.showBanner("停止失败：\(res.message)")
+                    self.pendingMachineWrites.removeAll { $0.id == rec.id }
+                    self.persistState()
+                    self.showBanner("未生效：\(res.message)")
                 }
             }
         }
     }
 
-    // MARK: - Machine Settings Commands
+    func acknowledgeUnknownWritesAfterHumanCheck() {
+        pendingMachineWrites.removeAll()
+        persistState()
+        showBanner(tr("已人工确认机器状态并解除未确认操作锁定", "Cleared unknown write lock"))
+    }
 
     func setBrewTemperature(_ celsius: Int) {
-        if demoModeEnabled { machineSettings.brewTemperatureC = celsius; return }
-        bridge.writeBrewTemperature(celsius: Int32(celsius)) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "冲煮温度已设为 \(celsius)°C" : "设置失败: \(res.message)") }
+        let clamped = min(max(celsius, 75), 105)
+        guard guardWriteReady() else { return }
+        if demoModeEnabled { machineSettings.brewTemperatureC = clamped; brewTempC = Double(clamped); return }
+        trackMachineWrite(kind: "brewTemp", summary: "冲泡目标温度 \(clamped)°C") { done in
+            self.bridge.writeBrewTemperature(celsius: Int32(clamped), completion: done)
         }
     }
 
     func setBrewCompensation(_ celsius: Int) {
-        if demoModeEnabled { machineSettings.brewCompensationC = celsius; return }
-        bridge.writeBrewCompensation(celsius: Int32(celsius)) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "温度补偿已设为 \(celsius)°C" : "设置失败: \(res.message)") }
+        let clamped = min(max(celsius, 0), 5)
+        guard guardWriteReady() else { return }
+        if demoModeEnabled { machineSettings.brewCompensationC = clamped; return }
+        trackMachineWrite(kind: "brewComp", summary: "冲泡温度补偿 \(clamped)°C") { done in
+            self.bridge.writeBrewCompensation(celsius: Int32(clamped), completion: done)
         }
     }
 
     func setSteamTemperature(_ celsius: Int) {
-        if demoModeEnabled { machineSettings.steamTemperatureC = celsius; return }
-        bridge.writeSteamTemperature(celsius: Int32(celsius)) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "蒸汽温度已设为 \(celsius)°C" : "设置失败: \(res.message)") }
+        let clamped = min(max(celsius, 110), 145)
+        guard guardWriteReady() else { return }
+        if demoModeEnabled { machineSettings.steamTemperatureC = clamped; steamTempC = Double(clamped); return }
+        trackMachineWrite(kind: "steamTemp", summary: "蒸汽目标温度 \(clamped)°C") { done in
+            self.bridge.writeSteamTemperature(celsius: Int32(clamped), completion: done)
         }
     }
 
     func setBrewHeating(_ enabled: Bool) {
+        guard guardWriteReady() else { return }
         if demoModeEnabled { machineSettings.brewHeating = enabled; return }
-        bridge.writeBrewHeating(enabled: enabled) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "冲煮加热已\(enabled ? "开启" : "关闭")" : "设置失败: \(res.message)") }
+        trackMachineWrite(kind: "brewHeat", summary: "冲泡锅炉加热 \(enabled ? "开启" : "关闭")") { done in
+            self.bridge.writeBrewHeating(enabled: enabled, completion: done)
         }
     }
 
     func setSteamHeating(_ enabled: Bool) {
+        guard guardWriteReady() else { return }
         if demoModeEnabled { machineSettings.steamHeating = enabled; return }
-        bridge.writeSteamHeating(enabled: enabled) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "蒸汽加热已\(enabled ? "开启" : "关闭")" : "设置失败: \(res.message)") }
+        trackMachineWrite(kind: "steamHeat", summary: "蒸汽锅炉加热 \(enabled ? "开启" : "关闭")") { done in
+            self.bridge.writeSteamHeating(enabled: enabled, completion: done)
         }
     }
 
     func setLight(_ enabled: Bool) {
+        guard guardWriteReady() else { return }
         if demoModeEnabled { machineSettings.lightOn = enabled; return }
-        bridge.writeLight(enabled: enabled) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "照明已\(enabled ? "开启" : "关闭")" : "设置失败: \(res.message)") }
+        trackMachineWrite(kind: "light", summary: "照明灯 \(enabled ? "开启" : "关闭")") { done in
+            self.bridge.writeLight(enabled: enabled, completion: done)
         }
     }
 
     func setRunMode(studio: Bool) {
+        guard guardWriteReady() else { return }
         if demoModeEnabled { machineSettings.studioMode = studio; return }
-        bridge.writeRunMode(studio: studio) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "运行模式已切换为\(studio ? "工作室模式" : "家用模式")" : "设置失败: \(res.message)") }
+        trackMachineWrite(kind: "runMode", summary: studio ? "工作室模式" : "家用模式") { done in
+            self.bridge.writeRunMode(studio: studio, completion: done)
         }
     }
 
     func setWaterSupply(piped: Bool) {
+        guard guardWriteReady() else { return }
         if demoModeEnabled { machineSettings.pipedWater = piped; return }
-        bridge.writeWaterSupply(piped: piped) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "进水方式已切换为\(piped ? "上下水" : "水箱")" : "设置失败: \(res.message)") }
+        trackMachineWrite(kind: "waterSupply", summary: piped ? "外接上下水" : "内置水箱") { done in
+            self.bridge.writeWaterSupply(piped: piped, completion: done)
         }
     }
 
     func setLeverMode(pressure: Bool, flow: Bool) {
+        guard guardWriteReady() else { return }
         if demoModeEnabled {
             machineSettings.leverPressure = pressure
             machineSettings.leverFlow = flow
             return
         }
-        bridge.writeLeverMode(pressure: pressure, flow: flow) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "拨杆模式已更新" : "设置失败: \(res.message)") }
+        trackMachineWrite(kind: "leverMode", summary: "拨杆模式更新") { done in
+            self.bridge.writeLeverMode(pressure: pressure, flow: flow, completion: done)
         }
     }
 
     func setStandby(minutes: Int, temperatureC: Int) {
+        guard guardWriteReady() else { return }
         if demoModeEnabled {
             machineSettings.standbyMinutes = minutes
             machineSettings.standbyTemperatureC = temperatureC
             return
         }
-        bridge.writeStandby(minutes: Int32(minutes), temperatureC: Int32(temperatureC)) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "待机参数已更新" : "设置失败: \(res.message)") }
+        trackMachineWrite(kind: "standby", summary: "待机 \(minutes)m / \(temperatureC)°C") { done in
+            self.bridge.writeStandby(minutes: Int32(minutes), temperatureC: Int32(temperatureC), completion: done)
         }
     }
 
     func setSleepScheduleEnabled(_ enabled: Bool) {
+        guard guardWriteReady() else { return }
         if demoModeEnabled { machineSettings.sleepScheduleEnabled = enabled; return }
-        bridge.writeSleepScheduleEnabled(enabled: enabled) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "睡眠计划已\(enabled ? "启用" : "停用")" : "设置失败: \(res.message)") }
+        trackMachineWrite(kind: "sleepEnable", summary: "睡眠计划 \(enabled ? "启用" : "停用")") { done in
+            self.bridge.writeSleepScheduleEnabled(enabled: enabled, completion: done)
         }
     }
 
     func saveWeeklySleepSchedule() {
+        guard guardWriteReady() else { return }
         if demoModeEnabled { showBanner("演示模式：7 天睡眠计划已保存"); return }
         let kmpDays = weeklySleepDays.map { d in
             WeeklySleepDay(
@@ -346,32 +687,55 @@ final class OpenHoyiStore: ObservableObject {
                 )
             )
         }
-        bridge.writeWeeklySleepSchedule(days: kmpDays) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "7 天睡眠计划已写入机器" : "写入失败: \(res.message)") }
+        trackMachineWrite(kind: "weeklySleep", summary: "写入 7 天睡眠计划") { done in
+            self.bridge.writeWeeklySleepSchedule(days: kmpDays, completion: done)
         }
     }
 
     func enterSleepNow() {
-        if demoModeEnabled { showBanner("演示模式：已发送立即休眠"); return }
-        bridge.enterSleepNow { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "机器已进入休眠" : "休眠失败: \(res.message)") }
+        guard guardWriteReady() else { return }
+        if demoModeEnabled { sleepStateRaw = 1; showBanner("演示模式：机器已进入休眠"); return }
+        trackMachineWrite(kind: "sleepNow", summary: "立即休眠") { done in
+            self.bridge.enterSleepNow(completion: done)
         }
     }
 
-    func resetCupCount() {
-        if demoModeEnabled { machineSettings.cupCount = 0; showBanner("演示模式：杯数已清零"); return }
-        bridge.resetCupCount(expectedCount: Int32(machineSettings.cupCount)) { [weak self] res in
-            Task { @MainActor in self?.showBanner(res.success ? "累计杯数已清零" : "清零失败: \(res.message)") }
+    func resetCupCount(confirmedCurrentCount: Int) {
+        guard guardWriteReady() else { return }
+        guard let actual = machineSettings.cupCount, actual == confirmedCurrentCount else {
+            showBanner("输入的当前杯数与新鲜回读不一致，已取消清零")
+            return
+        }
+        if demoModeEnabled { machineSettings.cupCount = 0; showBanner("演示模式：累计杯数已清零"); return }
+        trackMachineWrite(kind: "resetCups", summary: "清零累计杯数（原 \(actual)）") { done in
+            self.bridge.resetCupCount(expectedCount: Int32(actual), completion: done)
         }
     }
 
-    // MARK: - Curves & Quick Slots
+    func writeStoredLeverRecipe(curve: HoyiCurve, slot: Int) {
+        guard (1...5).contains(slot) else { return }
+        guard guardWriteReady() else { return }
+        if demoModeEnabled {
+            showBanner("演示模式：已将「\(curve.name)」写入机器槽位 \(slot)")
+            return
+        }
+        let params = curve.toStartParameters(slot: slot, scaleConnected: false)
+        trackMachineWrite(kind: "storedLever", summary: "写入机器拨杆槽位 \(slot)（\(curve.name)）") { done in
+            self.bridge.writeStoredLeverRecipe(parameters: params, completion: done)
+        }
+    }
+
+    // MARK: - Curves, Clipboard Exchange & Quick Slots
+
+    func curveForQuickSlot(_ slotOneBased: Int) -> HoyiCurve? {
+        let idx = slotOneBased - 1
+        guard idx >= 0 && idx < quickSlotIds.count else { return factoryCurves.first }
+        let cid = quickSlotIds[idx]
+        return allCurves.first { $0.id == cid }
+    }
 
     func setQuickSlot(index: Int, curveId: String) {
         guard index >= 0 && index < 5 else { return }
-        if quickSlotIds.count < 5 {
-            quickSlotIds = Array((quickSlotIds + ["factory-v3-001", "factory-v3-002", "factory-v3-003", "factory-v3-004", "factory-v3-005"]).prefix(5))
-        }
         quickSlotIds[index] = curveId
         persistState()
     }
@@ -394,13 +758,128 @@ final class OpenHoyiStore: ObservableObject {
         persistState()
     }
 
-    // MARK: - Legacy Import & History Export
+    func copyCurveToClipboard(_ curve: HoyiCurve) {
+        guard let json = LocalCurveExchangeCodec.exportDocumentJson(curve: curve) else { return }
+        UIPasteboard.general.string = json
+        showBanner("已复制「\(curve.name)」OpenHOYI JSON 配方到剪贴板")
+    }
 
-    func importLegacyFile(url: URL) {
+    func parseClipboardCurveCandidate() throws -> HoyiCurve {
+        guard let text = UIPasteboard.general.string, !text.isEmpty else {
+            throw NSError(domain: "OpenHOYI", code: 20, userInfo: [NSLocalizedDescriptionKey: "剪贴板为空，请先复制 OpenHOYI 配方 JSON"])
+        }
+        let parsed = try LocalCurveExchangeCodec.parseDocumentJson(text)
+        if allCurves.contains(where: { $0.name == parsed.name }) {
+            var renamed = parsed
+            renamed.name = "\(parsed.name) (导入)"
+            return renamed
+        }
+        return parsed
+    }
+
+    // MARK: - History ZIP, Full Backup/Restore & Legacy Import
+
+    func exportHistoryZipURL() -> URL? {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        var zipEntries: [SimpleZipWriter.Entry] = []
+
+        // Strip AI review from exported history ZIP per upstream rule!
+        let cleanShots = history.map { s -> ExtractionRecord in
+            var copy = s
+            copy.aiReview = nil
+            return copy
+        }
+        if let shotsData = try? enc.encode(cleanShots) {
+            zipEntries.append(.init(filename: "shots.json", data: shotsData))
+        }
+        for shot in cleanShots {
+            var csv = "elapsedSec,pressureBar,brewTempC,machineFlowMlS,totalWaterMl,scaleWeightG,scaleFlowGS\n"
+            for pt in shot.samples {
+                csv += String(format: "%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+                              pt.elapsedSec, pt.pressureBar, pt.brewTempC, pt.machineFlowMlS, pt.totalWaterMl, pt.scaleWeightG, pt.scaleFlowGS)
+            }
+            if let csvData = csv.data(using: .utf8) {
+                zipEntries.append(.init(filename: "samples/\(shot.id).csv", data: csvData))
+            }
+        }
+        if let beanData = beanEngine.exportJSON() {
+            zipEntries.append(.init(filename: "bean-inventory.json", data: beanData))
+        }
+        let manifest: [String: Any] = [
+            "format": "openhoyi-history-archive-v1",
+            "createdAt": ISO8601DateFormatter().string(from: Date()),
+            "shotCount": cleanShots.count
+        ]
+        if let mData = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted]) {
+            zipEntries.append(.init(filename: "manifest.json", data: mData))
+        }
+        let zipData = SimpleZipWriter.buildZip(entries: zipEntries)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("openhoyi-history-\(Int(Date().timeIntervalSince1970)).zip")
+        try? zipData.write(to: url, options: .atomic)
+        return url
+    }
+
+    func exportFullBackupURL() -> URL? {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        let tempDoc = FullAppBackupDocument(
+            customCurves: customCurves,
+            quickSlotIds: quickSlotIds,
+            history: history,
+            beanEvents: beanEvents,
+            appearance: appearance,
+            sha256: ""
+        )
+        guard let bodyBytes = try? enc.encode(tempDoc) else { return nil }
+        let digest = SHA256.hash(data: bodyBytes).map { String(format: "%02x", $0) }.joined()
+        var finalDoc = tempDoc
+        finalDoc.sha256 = digest
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let outData = try? enc.encode(finalDoc) else { return nil }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("openhoyi-full-backup-\(Int(Date().timeIntervalSince1970)).json")
+        try? outData.write(to: url, options: .atomic)
+        return url
+    }
+
+    func importLegacyOrBackupFile(url: URL) {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
             let data = try Data(contentsOf: url)
+            let dec = JSONDecoder()
+            dec.dateDecodingStrategy = .iso8601
+            if let backup = try? dec.decode(FullAppBackupDocument.self, from: data), backup.format == "OPENHOYI_IPAD_BACKUP" {
+                if isExtracting || pendingBeanDose != nil || hasUnresolvedMachineWrite {
+                    showBanner("存在活动萃取、待处理用豆或未确认写入，已拒绝覆盖恢复")
+                    return
+                }
+                // Save undo snapshot before restoring
+                if let undoUrl = exportFullBackupURL() {
+                    let destUndo = appSupportDirectory().appendingPathComponent("backup-before-restore.json")
+                    try? FileManager.default.removeItem(at: destUndo)
+                    try? FileManager.default.copyItem(at: undoUrl, to: destUndo)
+                }
+                customCurves = backup.customCurves
+                if backup.quickSlotIds.count == 5 { quickSlotIds = backup.quickSlotIds }
+                history = backup.history
+                appearance = backup.appearance
+                if let bev = backup.beanEvents, !bev.isEmpty {
+                    let env = BeanInventoryEnvelope(events: bev, sha256: computeEventsSha256(bev))
+                    let enc = JSONEncoder()
+                    enc.outputFormatting = [.sortedKeys]
+                    enc.dateEncodingStrategy = .iso8601
+                    if let bData = try? enc.encode(env) {
+                        try? bData.write(to: beanLedgerURL, options: .atomic)
+                        reloadBeanInventory()
+                    }
+                }
+                persistState()
+                showBanner("完整备份已恢复（原数据已留存恢复前快照）")
+                return
+            }
             if let shots = try? LegacyImportCodec.parseLegacyHistory(data: data) {
                 var merged = Dictionary(uniqueKeysWithValues: legacyHistory.map { ($0.id, $0) })
                 var added = 0
@@ -410,29 +889,33 @@ final class OpenHoyiStore: ObservableObject {
                 }
                 legacyHistory = merged.values.sorted { $0.createdAtMs > $1.createdAtMs }
                 persistState()
-                showBanner("已导入 \(added) 条旧版历史（共 \(legacyHistory.count) 条）")
+                showBanner("已导入 \(added) 条旧版历史（共 \(legacyHistory.count) 条只读记录）")
                 return
             }
             if let bundle = try? LegacyImportCodec.parseLegacyCurves(data: data) {
                 legacyCurves = bundle
                 persistState()
-                showBanner("已导入 \(bundle.curves.count) 条旧版曲线（只读查看）")
+                showBanner("已导入 \(bundle.curves.count) 条旧版曲线（独立只读浏览）")
                 return
             }
-            showBanner("无法识别文件格式，请选择 OpenHOYI 旧版历史或曲线 JSON")
+            if let text = String(data: data, encoding: .utf8),
+               let curve = try? LocalCurveExchangeCodec.parseDocumentJson(text) {
+                saveCustomCurve(curve)
+                showBanner("已导入配方：\(curve.name)")
+                return
+            }
+            showBanner("未识别该文件格式（支持完整备份、OpenHOYI 配方、旧版历史或旧版曲线 JSON）")
         } catch {
-            showBanner("导入失败: \(error.localizedDescription)")
+            showBanner("导入失败：\(error.localizedDescription)")
         }
     }
 
-    func exportHistoryJsonURL() -> URL? {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(history) else { return nil }
-        let fileUrl = FileManager.default.temporaryDirectory.appendingPathComponent("openhoyi-history-\(Int(Date().timeIntervalSince1970)).json")
-        try? data.write(to: fileUrl)
-        return fileUrl
+    private func computeEventsSha256(_ events: [BeanInventoryEvent]) -> String {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        enc.dateEncodingStrategy = .iso8601
+        let bytes = (try? enc.encode(events)) ?? Data()
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
     func exportDiagnosticsURL() -> URL? {
@@ -445,17 +928,15 @@ final class OpenHoyiStore: ObservableObject {
     // MARK: - Custom Background Image
 
     func saveCustomBackgroundImage(data: Data) {
-        let dir = appSupportDirectory()
-        let filename = "custom-bg.jpg"
-        let dest = dir.appendingPathComponent(filename)
+        let dest = appSupportDirectory().appendingPathComponent("custom-bg.jpg")
         do {
-            try data.write(to: dest)
-            appearance.customBackgroundFilename = filename
+            try data.write(to: dest, options: .atomic)
+            appearance.customBackgroundFilename = "custom-bg.jpg"
             appearance.background = .customPhoto
             persistState()
-            showBanner("已保存本地自定义背景（仅保存在本机）")
+            showBanner("已应用本地背景图（仅保存在本机）")
         } catch {
-            showBanner("背景保存失败: \(error.localizedDescription)")
+            showBanner("保存背景失败：\(error.localizedDescription)")
         }
     }
 
@@ -468,55 +949,47 @@ final class OpenHoyiStore: ObservableObject {
 
     // MARK: - DeepSeek AI Assistant
 
-    func sendAiPrompt(_ text: String) async {
+    func sendAiPrompt(_ text: String, attachmentNote: String? = nil) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard deepSeek.userConsented else {
-            showBanner("请先同意将对话与所选上下文发送至 DeepSeek API")
+            showBanner("请先阅读并同意发送数据至 DeepSeek")
             return
         }
         guard !deepSeek.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            showBanner("请先配置 DeepSeek API Key")
+            showBanner("请先填写 DeepSeek API Key")
             return
         }
-
-        aiMessages.append(AiChatMessage(role: .user, content: trimmed))
+        aiMessages.append(AiChatMessage(role: .user, content: trimmed, attachmentSummary: attachmentNote))
         isAiSending = true
         defer { isAiSending = false }
 
-        let systemPrompt = buildAiSystemPrompt()
-        var payloadMessages: [[String: String]] = [["role": "system", "content": systemPrompt]]
+        var payloadMessages: [[String: String]] = [["role": "system", "content": buildAiSystemPrompt(extraAttachment: attachmentNote)]]
         for m in aiMessages.suffix(12) {
             payloadMessages.append(["role": m.role == .user ? "user" : "assistant", "content": m.content])
         }
-
         do {
             let reply = try await callDeepSeek(messages: payloadMessages)
             let proposed = extractProposedCurve(from: reply)
             aiMessages.append(AiChatMessage(role: .assistant, content: reply, proposedCurve: proposed))
             persistState()
         } catch {
-            aiMessages.append(AiChatMessage(role: .assistant, content: "请求 DeepSeek 失败：\(error.localizedDescription)"))
+            aiMessages.append(AiChatMessage(role: .assistant, content: "请求未完成：\(error.localizedDescription)"))
         }
     }
 
     private func triggerAutoShotReviewIfEnabled(record: ExtractionRecord) {
         guard deepSeek.userConsented, deepSeek.autoReviewAfterShot,
+              !record.outcomeUnknown, !record.isManualPassive,
               !deepSeek.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               record.samples.count >= 5 else { return }
         Task {
             let prompt = """
-            请仅基于以下单杯实测萃取数据给出简明专业的中文萃取评价（不涉及聊天或其它杯历史）：
-            - 曲线：\(record.curveName)
-            - 时长：\(record.durationSec) 秒
-            - 峰值压力：\(String(format: "%.1f", record.peakPressureBar)) bar
-            - 平均冲煮温度：\(String(format: "%.1f", record.avgTempC)) °C
-            - 总出水量：\(String(format: "%.1f", record.totalWaterMl)) ml
-            - 最终液重：\(String(format: "%.1f", record.finalWeightG)) g
-            - 采样点数：\(record.samples.count)
+            请仅根据这杯实测数据给出简明中文复盘建议（不含其他杯历史与笔记）：
+            曲线：\(record.curveName)，时长：\(record.durationSec)s，峰值压力：\(String(format: "%.1f", record.peakPressureBar))bar，平均水温：\(String(format: "%.1f", record.avgTempC))°C，总出水量：\(String(format: "%.1f", record.totalWaterMl))mL，液重：\(String(format: "%.1f", record.finalWeightG))g。
             """
             if let review = try? await callDeepSeek(messages: [
-                ["role": "system", "content": "你是 HOYI.AI 咖啡萃取分析助手，请基于实测数据给出简洁、可执行的复盘建议。"],
+                ["role": "system", "content": "你是 HOYI.AI 咖啡萃取顾问，请给出简洁实用的中文评价。"],
                 ["role": "user", "content": prompt]
             ]) {
                 if let idx = self.history.firstIndex(where: { $0.id == record.id }) {
@@ -527,46 +1000,40 @@ final class OpenHoyiStore: ObservableObject {
         }
     }
 
-    private func buildAiSystemPrompt() -> String {
+    private func buildAiSystemPrompt(extraAttachment: String?) -> String {
         var lines = [
-            "你是 HOYI.AI，运行在 12.9 英寸 iPad Pro 上的 OpenHOYI 咖啡萃取助手。请用中文简洁专业地回答，绝不自动控制机器。",
-            "如需建议一条新的自定义配方，可在回复末尾附带一个 JSON 代码块（包含 name, temperatureC, flowMl, preinfusionSeconds, variableFlowLogic, targets(4个整数,bar*10或ml/s*10), segmentFlowMl(4个整数,ml)），用户可在原生界面确认后保存。"
+            "你是 HOYI.AI，运行在 12.9 英寸 iPad Pro 上的咖啡萃取助手。请用自然简洁的中文回答，绝不自动操作咖啡机。",
+            "如需建议本机新配方，可在回复末尾附带 ```json 代码块（含 name, temperatureC, flowMl, preinfusionSeconds, variableFlowLogic, targets[4], segmentFlowMl[4]），由用户在界面确认后保存。"
         ]
         if deepSeek.includeMachineState {
-            lines.append("当前机器状态：\(coffeeState)，固件 \(machineSettings.firmwareText)，冲煮温 \(String(format: "%.1f", brewTempC))°C，蒸汽温 \(String(format: "%.1f", steamTempC))°C，压力 \(String(format: "%.1f", brewPressureBar)) bar，电子秤 \(String(format: "%.1f", scaleWeightG)) g。")
+            lines.append("当前设备状态：\(firmwareStatusLabel)，冲泡 \(isIdleFresh ? String(format: "%.1f°C", brewTempC) : "--")，蒸汽 \(isIdleFresh ? String(format: "%.1f°C", steamTempC) : "--")，电子秤 \(isScaleFresh ? String(format: "%.1fg", scaleWeightG) : "--")。")
         }
         if deepSeek.includeActiveCurve, let c = activeCurve {
-            lines.append("当前选中曲线：\(c.name)（\(c.temperatureC)°C，总水量 \(c.flowMl)ml，预浸泡 \(c.preinfusionSeconds)s，模式：\(c.variableFlowLogic ? "变流" : "变压")）。")
+            lines.append("当前配方：\(c.name)（\(c.temperatureC)°C，\(c.flowMl)mL，\(c.variableFlowLogic ? "变流" : "变压")）。")
         }
         if deepSeek.includeRecentHistory, let latest = history.first {
-            lines.append("最近一杯记录：\(latest.curveName)，\(latest.durationSec)s，峰值 \(String(format: "%.1f", latest.peakPressureBar))bar，液重 \(String(format: "%.1f", latest.finalWeightG))g。")
+            lines.append("最近一杯：\(latest.curveName)，\(latest.durationSec)s，峰值 \(String(format: "%.1f", latest.peakPressureBar))bar，液重 \(String(format: "%.1f", latest.finalWeightG))g。")
+        }
+        if let extra = extraAttachment, !extra.isEmpty {
+            lines.append("用户附加参考内容：\n\(extra)")
         }
         return lines.joined(separator: "\n")
     }
 
     private func callDeepSeek(messages: [[String: String]]) async throws -> String {
-        guard let url = URL(string: "https://api.deepseek.com/chat/completions") else {
-            throw URLError(.badURL)
-        }
+        guard let url = URL(string: "https://api.deepseek.com/chat/completions") else { throw URLError(.badURL) }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("Bearer \(deepSeek.apiKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
-        let body: [String: Any] = [
-            "model": deepSeek.model,
-            "messages": messages,
-            "temperature": 0.6
-        ]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["model": deepSeek.model, "messages": messages, "temperature": 0.6])
         let (data, response) = try await URLSession.shared.data(for: req)
         if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
-            throw NSError(domain: "DeepSeek", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+            throw NSError(domain: "DeepSeek", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"])
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
-              let message = choices.first?["message"] as? [String: Any],
-              let content = message["content"] as? String else {
+              let content = (choices.first?["message"] as? [String: Any])?["content"] as? String else {
             throw NSError(domain: "DeepSeek", code: -1, userInfo: [NSLocalizedDescriptionKey: "响应解析失败"])
         }
         return content
@@ -576,37 +1043,39 @@ final class OpenHoyiStore: ObservableObject {
         guard let start = text.range(of: "```json"),
               let end = text.range(of: "```", range: start.upperBound..<text.endIndex) else { return nil }
         let rawJson = String(text[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let docCurve = try? LocalCurveExchangeCodec.parseDocumentJson(rawJson) { return docCurve }
         guard let data = rawJson.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let name = obj["name"] as? String else { return nil }
-        let temp = (obj["temperatureC"] as? Int) ?? 92
+        let temp = min(max((obj["temperatureC"] as? Int) ?? 92, 75), 105)
         let flowMl = (obj["flowMl"] as? Int) ?? 65
         let pre = (obj["preinfusionSeconds"] as? Int) ?? 5
         let varFlow = (obj["variableFlowLogic"] as? Bool) ?? false
-        let targets = (obj["targets"] as? [Int]) ?? [30, 90, 60, 0]
-        let flows = (obj["segmentFlowMl"] as? [Int]) ?? [15, 35, 15, 0]
+        let targets = Array(((obj["targets"] as? [Int]) ?? [30, 90, 60, 0] + [0, 0, 0, 0]).prefix(4))
+        let flows = Array(((obj["segmentFlowMl"] as? [Int]) ?? [15, 35, 15, 0] + [0, 0, 0, 0]).prefix(4))
         let segCount = max(2, min(4, flows.filter { $0 > 0 }.count))
         return HoyiCurve(
-            id: "ai-\(UUID().uuidString.prefix(8))",
+            id: "draft-\(UUID().uuidString.lowercased())",
             isFactory: false,
             category: .medium,
             name: name,
-            tips: "由 HOYI.AI 提议，需在原生界面确认后使用。",
+            tips: "HOYI.AI 配方提案（已由用户确认保存）",
             flowMl: flowMl,
             weightTenthsGram: 360,
             weightCompensationTenthsGram: 0,
             preinfusionSeconds: pre,
-            temperatureC: min(max(temp, 75), 105),
+            temperatureC: temp,
             pressureLogic: varFlow,
             variableFlowLogic: varFlow,
+            firstSegmentFlowMode: false,
             segmentCount: segCount,
-            targets: Array((targets + [0, 0, 0, 0]).prefix(4)),
-            segmentFlowMl: Array((flows + [0, 0, 0, 0]).prefix(4)),
+            targets: targets,
+            segmentFlowMl: flows,
             firstDurationSeconds: 5
         )
     }
 
-    // MARK: - Demo Simulation Mode (for testing 12.9" iPad Pro UI without physical machine)
+    // MARK: - Demo Simulation Mode (Clearly Labeled Non-BLE Preview)
 
     func toggleDemoMode(_ enabled: Bool) {
         demoModeEnabled = enabled
@@ -616,90 +1085,118 @@ final class OpenHoyiStore: ObservableObject {
             coffeeState = "READY"
             scaleState = "READY"
             connectedScaleProtocol = "bookoo"
-            machineSettings.firmwareText = "1.1.6 (Demo)"
+            machineSettings.firmwareText = "1.1.6"
+            machineSettings.brewTemperatureC = 93
+            machineSettings.steamTemperatureC = 120
             machineSettings.brewHeating = true
             machineSettings.steamHeating = true
-            brewTempC = 92.4
-            steamTempC = 135.2
+            machineSettings.cupCount = 128
+            brewTempC = 93.0
+            steamTempC = 120.0
+            brewPressureBar = 0.0
+            steamPressureBar = 0.9
             scaleWeightG = 0.0
             scaleBattery = 92
-            showBanner("已开启演示模式：可体验 12.9\" iPad Pro 实时曲线与全部功能")
+            lastIdleAt = Date()
+            lastSettingsAt = Date()
+            lastScaleAt = Date()
         } else {
-            isExtracting = false
+            extractionState = "IDLE"
             coffeeState = "DISCONNECTED"
             scaleState = "DISCONNECTED"
         }
     }
 
-    private func startDemoExtraction(curve: HoyiCurve) {
+    private func startDemoExtraction(curve: HoyiCurve, prefillMidShot: Bool) {
         liveSamples.removeAll()
         demoTickCount = 0
         elapsedSec = 0
         totalWaterMl = 0
         scaleWeightG = 0
-        isExtracting = true
+        confirmedTareBaselineG = 0.0
+        outcomeWasUnknown = false
+        extractionState = "RUNNING"
         valveOpen = true
         activeShotStart = Date()
+
+        if prefillMidShot {
+            for step in 1...36 {
+                let t = Double(step) * 0.5
+                let p = t < 5 ? 2.6 : (t < 18 ? 8.9 : 7.8)
+                let f = t < 5 ? 1.8 : 2.3
+                let w = max(0, (t - 4.0) * 2.0)
+                liveSamples.append(ExtractionSample(elapsedSec: t, pressureBar: p, brewTempC: Double(curve.temperatureC), machineFlowMlS: f, totalWaterMl: t * 2.1, scaleWeightG: w, scaleFlowGS: t < 5 ? 0.1 : 2.0))
+                elapsedSec = t
+                brewPressureBar = p
+                brewTempC = Double(curve.temperatureC)
+                machineFlowMlS = f
+                totalWaterMl = t * 2.1
+                scaleWeightG = w
+                scaleFlowGS = 2.0
+                demoTickCount = step
+            }
+            return
+        }
+
         demoTimer?.invalidate()
         demoTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                guard let self, self.isExtracting else { return }
+                guard let self, self.extractionState == "RUNNING" else { return }
                 self.demoTickCount += 1
                 let t = Double(self.demoTickCount) * 0.5
                 self.elapsedSec = t
-                let targetP = t < 5 ? 2.5 : (t < 20 ? 9.0 : max(4.0, 9.0 - (t - 20) * 0.35))
-                self.brewPressureBar = max(0, targetP + Double.random(in: -0.15...0.15))
-                self.brewTempC = Double(curve.temperatureC) + Double.random(in: -0.3...0.3)
-                self.machineFlowMlS = t < 5 ? 1.8 : 2.2 + Double.random(in: -0.15...0.15)
+                let targetP = t < 5 ? 2.5 : (t < 20 ? 9.0 : max(4.2, 9.0 - (t - 20) * 0.35))
+                self.brewPressureBar = max(0, targetP + Double.random(in: -0.12...0.12))
+                self.brewTempC = Double(curve.temperatureC) + Double.random(in: -0.2...0.2)
+                self.machineFlowMlS = t < 5 ? 1.8 : 2.2
                 self.totalWaterMl += self.machineFlowMlS * 0.5
-                self.scaleFlowGS = t < 6 ? 0.1 : max(0, 1.7 + Double.random(in: -0.2...0.2))
+                self.scaleFlowGS = t < 5.5 ? 0.1 : 1.75
                 self.scaleWeightG += self.scaleFlowGS * 0.5
-                self.liveSamples.append(
-                    ExtractionSample(
-                        elapsedSec: t,
-                        pressureBar: self.brewPressureBar,
-                        brewTempC: self.brewTempC,
-                        machineFlowMlS: self.machineFlowMlS,
-                        totalWaterMl: self.totalWaterMl,
-                        scaleWeightG: self.scaleWeightG,
-                        scaleFlowGS: self.scaleFlowGS
-                    )
-                )
-                if t >= 30.0 {
-                    self.finishDemoExtraction()
+                self.liveSamples.append(ExtractionSample(elapsedSec: t, pressureBar: self.brewPressureBar, brewTempC: self.brewTempC, machineFlowMlS: self.machineFlowMlS, totalWaterMl: self.totalWaterMl, scaleWeightG: self.scaleWeightG, scaleFlowGS: self.scaleFlowGS))
+                if (curve.weightTenthsGram > 0 && self.scaleWeightG >= curve.targetWeightGrams) || t >= 29.0 {
+                    self.finishDemoExtraction(manual: false)
                 }
             }
         }
     }
 
-    private func finishDemoExtraction() {
+    private func finishDemoExtraction(manual: Bool) {
         demoTimer?.invalidate()
         demoTimer = nil
-        isExtracting = false
+        extractionState = "ENDED_OBSERVED"
+        extractionStopReason = manual ? "MANUAL" : "TARGET_WEIGHT"
         valveOpen = false
         brewPressureBar = 0
         machineFlowMlS = 0
         scaleFlowGS = 0
-        finalizeShotIfNeeded()
+        finalizeShotIfNeeded(manualPassive: false)
     }
 
     // MARK: - KMP Event Handlers
 
     func handleCoffeeState(stateName: String, firmware: String?, failure: String?) {
         coffeeState = stateName
+        coffeeFailureReason = failure
         if let fw = firmware { machineSettings.firmwareText = fw }
-        if let fail = failure {
-            appendDiagnostic("咖啡机连接失败: \(fail)")
-            showBanner("咖啡机状态异常: \(fail)")
+        if stateName == "READY", let dev = discoveredDevices.first(where: { $0.isCoffeeMachine }) {
+            rememberedCoffeeId = dev.id
+            rememberedCoffeeName = dev.name
+            persistState()
         }
     }
 
     func handleScaleState(stateName: String, protocolId: String?) {
         scaleState = stateName
         connectedScaleProtocol = protocolId
+        if stateName == "READY", let dev = discoveredDevices.first(where: { !$0.isCoffeeMachine }) {
+            rememberedScaleId = dev.id
+            rememberedScaleProto = protocolId ?? "bookoo"
+            persistState()
+        }
     }
 
     func handleSettings(_ s: Settings) {
+        lastSettingsAt = Date()
         machineSettings = MachineSettingsSnapshot(
             firmwareText: "\(s.firmwareMajor).\(s.firmwareMinor).\(s.firmwarePatch)",
             brewTemperatureC: Int(s.brewTemperatureC),
@@ -721,25 +1218,18 @@ final class OpenHoyiStore: ObservableObject {
     }
 
     func handleIdleTelemetry(_ t: IdleTelemetry) {
-        if isExtracting {
-            finalizeShotIfNeeded()
-            isExtracting = false
-        }
+        lastIdleAt = Date()
         brewTempC = Double(t.brewTemperatureHundredthsC) / 100.0
         steamTempC = Double(t.steamTemperatureHundredthsC) / 100.0
         brewPressureBar = Double(t.brewPressureTenthsBar) / 10.0
         steamPressureBar = Double(t.steamPressureTenthsBar) / 10.0
+        sleepStateRaw = Int(t.sleepStateRaw)
         alarmBits = Int(t.alarmBits)
         machineSettings.cupCount = Int(t.cupCount)
         valveOpen = false
     }
 
     func handleExtractionTelemetry(_ t: ExtractionTelemetry) {
-        if !isExtracting {
-            isExtracting = true
-            liveSamples.removeAll()
-            activeShotStart = Date()
-        }
         elapsedSec = Double(t.elapsedSeconds)
         brewPressureBar = Double(t.pressureTenthsBar) / 10.0
         totalWaterMl = Double(t.totalWaterTenthsMl) / 10.0
@@ -759,6 +1249,45 @@ final class OpenHoyiStore: ObservableObject {
         )
     }
 
+    func handleExtractionStateChanged(stateName: String, stopReason: String?, baselineHg: Int, hasBaseline: Bool, outcomeUnknown: Bool) {
+        let prev = extractionState
+        extractionState = stateName
+        extractionStopReason = stopReason
+        confirmedTareBaselineG = hasBaseline ? (Double(baselineHg) / 100.0) : nil
+        outcomeWasUnknown = outcomeUnknown
+
+        if stateName == "RUNNING" && prev != "RUNNING" {
+            scaleAutoTimerText = "萃取计时同步中"
+        }
+        if stateName == "ENDED_OBSERVED" && prev != "ENDED_OBSERVED" {
+            scaleAutoTimerText = "萃取结束，计时已停"
+            finalizeShotIfNeeded(manualPassive: false)
+        } else if stateName == "OUTCOME_UNKNOWN" && prev != "OUTCOME_UNKNOWN" {
+            finalizeShotIfNeeded(manualPassive: false)
+            showBanner("萃取结束状态未知，请立即在机器旁核对是否已停水")
+        }
+    }
+
+    func handlePassiveShotEvent(eventName: String, telemetry: ExtractionTelemetry?) {
+        switch eventName {
+        case "STARTED":
+            passiveManualActive = true
+            liveSamples.removeAll()
+            activeShotStart = Date()
+            selectedTab = .extract
+        case "ENDED":
+            let wasActive = passiveManualActive
+            passiveManualActive = false
+            if wasActive && liveSamples.count >= 12 {
+                finalizeShotIfNeeded(manualPassive: true)
+            }
+        case "INTERRUPTED":
+            passiveManualActive = false
+        default:
+            break
+        }
+    }
+
     func handleWeeklySchedule(_ schedule: WeeklySleepSchedule) {
         let items = schedule.days.enumerated().map { idx, d in
             SleepDayEditorItem(
@@ -770,10 +1299,14 @@ final class OpenHoyiStore: ObservableObject {
                 wakeMinute: Int(d.time.wakeMinute)
             )
         }
-        if items.count == 7 { weeklySleepDays = items }
+        if items.count == 7 {
+            weeklySleepDays = items
+            hasFullWeeklySleepReadback = true
+        }
     }
 
     func handleScaleObservation(_ obs: ScaleObservation) {
+        lastScaleAt = Date()
         scaleWeightG = Double(obs.hundredthsGram) / 100.0
         if let flow = obs.deviceFlowHundredths {
             scaleFlowGS = Double(flow.int32Value) / 100.0
@@ -781,33 +1314,53 @@ final class OpenHoyiStore: ObservableObject {
         if let bat = obs.batteryPercent {
             scaleBattery = Int(bat.int32Value)
         }
+        scaleWeightTrend.append((t: Date(), g: scaleWeightG))
+        if scaleWeightTrend.count > 120 {
+            scaleWeightTrend.removeFirst(scaleWeightTrend.count - 120)
+        }
     }
 
-    private func finalizeShotIfNeeded() {
+    private func finalizeShotIfNeeded(manualPassive: Bool) {
         guard !liveSamples.isEmpty else { return }
         let curve = activeCurve
         let peakP = liveSamples.map(\.pressureBar).max() ?? 0
         let avgT = liveSamples.map(\.brewTempC).reduce(0, +) / Double(liveSamples.count)
-        let linkedDose = (pendingBeanDose?.confirmed == true) ? pendingBeanDose : nil
+        let rawEndG = liveSamples.last?.scaleWeightG ?? scaleWeightG
+        // Per upstream PR #190 (7aa03ac): compute beverage weight from start baseline delta when confirmed!
+        let firstSecG = confirmedTareBaselineG ?? liveSamples.first(where: { $0.elapsedSec <= 1.2 })?.scaleWeightG
+        let netBeverageG = firstSecG != nil ? max(0, rawEndG - firstSecG!) : rawEndG
+
+        let linkedDose = (!manualPassive && pendingBeanDose?.confirmed == true) ? pendingBeanDose : nil
         let record = ExtractionRecord(
             createdAt: activeShotStart ?? Date(),
-            curveId: curve?.id ?? "unknown",
-            curveName: curve?.name ?? "萃取记录",
+            curveId: manualPassive ? "manual-lever" : (curve?.id ?? "unknown"),
+            curveName: manualPassive ? "机器手动拨杆萃取" : (curve?.name ?? "萃取记录"),
+            curveFingerprint: manualPassive ? nil : curve?.fingerprint,
+            slot: activeSlot,
+            isManualPassive: manualPassive,
+            outcomeUnknown: outcomeWasUnknown,
+            stopReason: extractionStopReason,
             durationSec: Int(liveSamples.last?.elapsedSec ?? elapsedSec),
             peakPressureBar: peakP,
             avgTempC: avgT,
             totalWaterMl: liveSamples.last?.totalWaterMl ?? totalWaterMl,
-            finalWeightG: liveSamples.last?.scaleWeightG ?? scaleWeightG,
+            finalWeightG: netBeverageG,
+            rawEndScaleG: rawEndG,
+            tareBaselineConfirmed: confirmedTareBaselineG != nil,
             samples: liveSamples,
             beanBatchId: linkedDose?.batchId,
             beanName: linkedDose?.beanName,
             beanDoseMg: linkedDose?.doseMg
         )
-        if linkedDose != nil {
-            pendingBeanDose = nil
-        }
+        if linkedDose != nil { pendingBeanDose = nil }
+        liveSamples.removeAll()
         history.insert(record, at: 0)
+        if history.count > 500 { history = Array(history.prefix(500)) }
         persistState()
+
+        if appearance.brewSoundEnabled && !outcomeWasUnknown && extractionStopReason != "MANUAL" && (alarmBits & 0xBFFF) == 0 {
+            BrewFeedbackAudioManager.shared.play(clipId: appearance.brewSoundClipId)
+        }
         triggerAutoShotReviewIfEnabled(record: record)
     }
 
@@ -822,28 +1375,9 @@ final class OpenHoyiStore: ObservableObject {
         beanCorruptionWarning = beanEngine.corruptionWarning
     }
 
-    func addBeanBatch(
-        beanName: String,
-        roaster: String,
-        initialGrams: Double,
-        purchasedOn: Date?,
-        roastedOn: Date?,
-        openedOn: Date?,
-        notes: String,
-        existingBeanId: String? = nil
-    ) {
+    func addBeanBatch(beanName: String, roaster: String, initialGrams: Double, purchasedOn: Date?, roastedOn: Date?, openedOn: Date?, notes: String, existingBeanId: String? = nil) {
         do {
-            _ = try beanEngine.addBatch(
-                beanName: beanName,
-                roaster: roaster,
-                initialGrams: initialGrams,
-                purchasedOn: purchasedOn,
-                roastedOn: roastedOn,
-                openedOn: openedOn,
-                notes: notes,
-                existingBeanId: existingBeanId,
-                storageURL: beanLedgerURL
-            )
+            _ = try beanEngine.addBatch(beanName: beanName, roaster: roaster, initialGrams: initialGrams, purchasedOn: purchasedOn, roastedOn: roastedOn, openedOn: openedOn, notes: notes, existingBeanId: existingBeanId, storageURL: beanLedgerURL)
             reloadBeanInventory()
             showBanner("已入库：\(beanName)（\(String(format: "%.1f", initialGrams))g）")
         } catch {
@@ -854,33 +1388,21 @@ final class OpenHoyiStore: ObservableObject {
     func savePendingBeanDose(batch: CoffeeBeanBatch, grams: Double) {
         let mg = Int64((grams * 1000.0).rounded())
         guard mg > 0 else { return }
-        pendingBeanDose = PendingBeanDose(
-            eventId: UUID().uuidString,
-            batchId: batch.id,
-            beanName: batch.bean.name,
-            doseMg: mg,
-            confirmed: false,
-            confirmedAt: nil
-        )
+        pendingBeanDose = PendingBeanDose(eventId: UUID().uuidString, batchId: batch.id, beanName: batch.bean.name, doseMg: mg, confirmed: false, confirmedAt: nil)
         persistState()
-        showBanner("已保存本次用豆选择（尚未扣库存），请核对后点击确认扣减")
+        showBanner("已保存用豆选择（尚未扣库存），核对后请点「确认用豆并扣库存」")
     }
 
     func confirmPendingBeanDose() {
         guard var pending = pendingBeanDose, !pending.confirmed else { return }
         do {
-            _ = try beanEngine.consume(
-                eventId: pending.eventId,
-                batchId: pending.batchId,
-                amountMg: pending.doseMg,
-                storageURL: beanLedgerURL
-            )
+            _ = try beanEngine.consume(eventId: pending.eventId, batchId: pending.batchId, amountMg: pending.doseMg, storageURL: beanLedgerURL)
             pending.confirmed = true
             pending.confirmedAt = Date()
             pendingBeanDose = pending
             reloadBeanInventory()
             persistState()
-            showBanner("已确认扣减 \(String(format: "%.2f", Double(pending.doseMg) / 1000.0))g，将关联下一杯萃取")
+            showBanner("已扣减 \(String(format: "%.1f", Double(pending.doseMg) / 1000.0))g，将自动关联下一杯萃取")
         } catch {
             showBanner("扣减失败：\(error.localizedDescription)")
         }
@@ -889,7 +1411,7 @@ final class OpenHoyiStore: ObservableObject {
     func cancelPendingBeanDose() {
         pendingBeanDose = nil
         persistState()
-        showBanner("已清除本次用豆选择（已扣库存不自动返还，如需更正请使用库存调整）")
+        showBanner("已结束本次用豆关联（已扣库存不自动退回，如需修正请使用调整库存）")
     }
 
     func adjustBeanBatch(batchId: String, deltaGrams: Double, reason: String) {
@@ -906,11 +1428,11 @@ final class OpenHoyiStore: ObservableObject {
     func exportBeanInventoryURL() -> URL? {
         guard let data = beanEngine.exportJSON() else { return nil }
         let fileUrl = FileManager.default.temporaryDirectory.appendingPathComponent("openhoyi-beans-\(Int(Date().timeIntervalSince1970)).json")
-        try? data.write(to: fileUrl)
+        try? data.write(to: fileUrl, options: .atomic)
         return fileUrl
     }
 
-    // MARK: - Persistence & Helpers
+    // MARK: - Persistence
 
     func appendDiagnostic(_ line: String) {
         let stamp = ISO8601DateFormatter().string(from: Date())
@@ -934,7 +1456,12 @@ final class OpenHoyiStore: ObservableObject {
         var deepSeek: DeepSeekSettings
         var aiMessages: [AiChatMessage]
         var coffeePassword: String
+        var rememberedCoffeeId: String?
+        var rememberedCoffeeName: String?
+        var rememberedScaleId: String?
+        var rememberedScaleProto: String?
         var pendingBeanDose: PendingBeanDose?
+        var pendingMachineWrites: [PendingMachineWrite]?
     }
 
     private func appSupportDirectory() -> URL {
@@ -944,7 +1471,7 @@ final class OpenHoyiStore: ObservableObject {
         return dir
     }
 
-    private var stateFileURL: URL { appSupportDirectory().appendingPathComponent("state-v1.json") }
+    private var stateFileURL: URL { appSupportDirectory().appendingPathComponent("state-v2.json") }
 
     func persistState() {
         let payload = PersistedPayload(
@@ -958,7 +1485,12 @@ final class OpenHoyiStore: ObservableObject {
             deepSeek: deepSeek,
             aiMessages: Array(aiMessages.suffix(60)),
             coffeePassword: coffeePassword,
-            pendingBeanDose: pendingBeanDose
+            rememberedCoffeeId: rememberedCoffeeId,
+            rememberedCoffeeName: rememberedCoffeeName,
+            rememberedScaleId: rememberedScaleId,
+            rememberedScaleProto: rememberedScaleProto,
+            pendingBeanDose: pendingBeanDose,
+            pendingMachineWrites: pendingMachineWrites
         )
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -982,41 +1514,58 @@ final class OpenHoyiStore: ObservableObject {
         deepSeek = payload.deepSeek
         aiMessages = payload.aiMessages
         coffeePassword = payload.coffeePassword
+        rememberedCoffeeId = payload.rememberedCoffeeId
+        rememberedCoffeeName = payload.rememberedCoffeeName
+        rememberedScaleId = payload.rememberedScaleId
+        rememberedScaleProto = payload.rememberedScaleProto
         pendingBeanDose = payload.pendingBeanDose
+        // Any interrupted WRITING record on disk becomes UNKNOWN on restart per upstream rule!
+        pendingMachineWrites = (payload.pendingMachineWrites ?? []).map { item in
+            var copy = item
+            copy.state = .unknown
+            return copy
+        }
     }
 }
 
 private final class BridgeListenerProxy: NSObject, IosBridgeListener {
     weak var store: OpenHoyiStore?
-
     func onCoffeeStateChanged(stateName: String, firmware: String?, failureReason: String?) {
         Task { @MainActor in store?.handleCoffeeState(stateName: stateName, firmware: firmware, failure: failureReason) }
     }
-
     func onScaleStateChanged(stateName: String, protocolId: String?) {
         Task { @MainActor in store?.handleScaleState(stateName: stateName, protocolId: protocolId) }
     }
-
     func onSettings(settings: Settings) {
         Task { @MainActor in store?.handleSettings(settings) }
     }
-
     func onIdleTelemetry(telemetry: IdleTelemetry) {
         Task { @MainActor in store?.handleIdleTelemetry(telemetry) }
     }
-
     func onExtractionTelemetry(telemetry: ExtractionTelemetry) {
         Task { @MainActor in store?.handleExtractionTelemetry(telemetry) }
     }
-
     func onWeeklySleepSchedule(schedule: WeeklySleepSchedule) {
         Task { @MainActor in store?.handleWeeklySchedule(schedule) }
     }
-
     func onScaleObservation(observation: ScaleObservation) {
         Task { @MainActor in store?.handleScaleObservation(observation) }
     }
-
+    func onExtractionStateChanged(stateName: String, stopReason: String?, baselineHundredthsGram: Int32, hasBaseline: Bool, outcomeUnknown: Bool) {
+        Task { @MainActor in store?.handleExtractionStateChanged(stateName: stateName, stopReason: stopReason, baselineHg: Int(baselineHundredthsGram), hasBaseline: hasBaseline, outcomeUnknown: outcomeUnknown) }
+    }
+    func onPassiveShotEvent(eventName: String, telemetry: ExtractionTelemetry?) {
+        Task { @MainActor in store?.handlePassiveShotEvent(eventName: eventName, telemetry: telemetry) }
+    }
+    func onTareStateChanged(stateName: String) {
+        Task { @MainActor in store?.tareStateName = stateName }
+    }
+    func onPreheatStateChanged(stateName: String, targetC: Int32) {
+        Task { @MainActor in
+            store?.preheatStateName = stateName
+            store?.preheatTargetC = Int(targetC)
+        }
+    }
     func onDiagnostic(message: String) {
         Task { @MainActor in store?.appendDiagnostic(message) }
     }

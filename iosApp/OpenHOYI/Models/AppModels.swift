@@ -607,16 +607,39 @@ struct SleepDayEditorItem: Identifiable, Equatable {
 // MARK: - DeepSeek AI Assistant & Full App Backup
 
 struct DeepSeekSettings: Codable, Equatable {
-    var apiKey: String = ""
-    var model: String = "deepseek-chat"
-    var userConsented: Bool = false
+    var apiKey: String = ""                       // lives in Keychain only, never in JSON/backups
+    var model: String = AiModelPolicy.flash
+    var reasoning: String = AiReasoningEffort.low.rawValue
+    var consentVersion: Int = 0                   // legacy Bool consent is deliberately not accepted
     var autoReviewAfterShot: Bool = false
     var includeMachineState: Bool = true
     var includeActiveCurve: Bool = true
     var includeRecentHistory: Bool = true
 
+    var userConsented: Bool {
+        get { AiConsentPolicy.accepts(consentVersion) }
+        set { consentVersion = newValue ? AiConsentPolicy.currentVersion : 0 }
+    }
+    var effort: AiReasoningEffort {
+        get { AiReasoningEffort.fromStored(reasoning) }
+        set { reasoning = newValue.rawValue }
+    }
+
     enum CodingKeys: String, CodingKey {
-        case model, userConsented, autoReviewAfterShot, includeMachineState, includeActiveCurve, includeRecentHistory
+        case model, reasoning, consentVersion, autoReviewAfterShot, includeMachineState, includeActiveCurve, includeRecentHistory
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        model = AiModelPolicy.normalized((try? c.decode(String.self, forKey: .model)) ?? AiModelPolicy.flash)
+        reasoning = (try? c.decode(String.self, forKey: .reasoning)) ?? AiReasoningEffort.low.rawValue
+        consentVersion = (try? c.decode(Int.self, forKey: .consentVersion)) ?? 0
+        autoReviewAfterShot = (try? c.decode(Bool.self, forKey: .autoReviewAfterShot)) ?? false
+        includeMachineState = (try? c.decode(Bool.self, forKey: .includeMachineState)) ?? true
+        includeActiveCurve = (try? c.decode(Bool.self, forKey: .includeActiveCurve)) ?? true
+        includeRecentHistory = (try? c.decode(Bool.self, forKey: .includeRecentHistory)) ?? true
     }
 }
 
@@ -627,7 +650,10 @@ struct AiChatMessage: Identifiable, Codable, Equatable {
     var content: String
     var attachmentSummary: String? = nil
     var createdAt: Date = Date()
-    var proposedCurve: HoyiCurve? = nil
+    var attachments: [AiAttachmentRef]? = nil
+    var curveCardIds: [String]? = nil
+    var proposals: [HoyiCurve]? = nil
+    var incomplete: Bool? = nil
 }
 
 struct FullAppBackupDocument: Codable {

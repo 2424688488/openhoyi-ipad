@@ -3,6 +3,8 @@ import SwiftUI
 struct MainSplitView: View {
     @EnvironmentObject var store: OpenHoyiStore
     @Environment(\.colorScheme) private var colorScheme
+    @State private var stageWidth: CGFloat = 1000
+    private var compact: Bool { stageWidth < 700 }
 
     var body: some View {
         let tokens = store.tokens(colorScheme: colorScheme)
@@ -29,18 +31,21 @@ struct MainSplitView: View {
                                         Image(systemName: tab.systemIcon)
                                             .font(.system(size: 17 * fs, weight: .medium))
                                             .frame(width: 22)
-                                        Text(tab.title(store.isEn))
-                                            .font(.system(size: 16 * fs, weight: active ? .bold : .medium))
-                                            .lineLimit(1)
-                                        Spacer(minLength: 0)
+                                        if !compact {
+                                            Text(tab.title(store.isEn))
+                                                .font(.system(size: 16 * fs, weight: active ? .bold : .medium))
+                                                .lineLimit(1)
+                                            Spacer(minLength: 0)
+                                        }
                                         if tab == .extract && store.isExtracting {
                                             Circle()
                                                 .fill(Color.red)
                                                 .frame(width: 8, height: 8)
                                         }
                                     }
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 48)
+                                    .padding(.horizontal, compact ? 0 : 12)
+                                    .frame(maxWidth: .infinity, minHeight: 48)
+                                    .accessibilityLabel(tab.title(store.isEn))
                                     .background(active ? tokens.activeFill : Color.clear)
                                     .foregroundStyle(active ? tokens.accent : tokens.ink)
                                     .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -59,6 +64,9 @@ struct MainSplitView: View {
                     VStack(spacing: 8) {
                         Rectangle().fill(tokens.line).frame(height: 1)
 
+                        if compact {
+                            compactDeviceButtons(tokens: tokens)
+                        } else {
                         // Coffee Machine Card
                         VStack(spacing: 5) {
                             Text(store.tr("咖啡机", "Machine"))
@@ -129,11 +137,12 @@ struct MainSplitView: View {
                         .padding(9)
                         .background(tokens.panel)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.bottom, 14)
                 }
-                .frame(width: 144)
+                .frame(width: compact ? 76 : 144)
                 .background(tokens.paper)
                 .overlay(alignment: .trailing) {
                     Rectangle().fill(tokens.line).frame(width: 1)
@@ -178,10 +187,47 @@ struct MainSplitView: View {
                 }
             }
         }
+        .background(GeometryReader { g in
+            Color.clear
+                .onAppear { stageWidth = g.size.width }
+                .onChange(of: g.size.width) { stageWidth = $0 }
+        })
         .sheet(isPresented: $store.showBleSheet) {
             BleConnectionSheet()
                 .environmentObject(store)
                 .onAppear { store.activateBluetoothIfNeeded() }
+        }
+    }
+}
+
+extension MainSplitView {
+    @ViewBuilder
+    func compactDeviceButtons(tokens: OhThemeTokens) -> some View {
+        VStack(spacing: 8) {
+            Button {
+                if store.isCoffeeReady && !store.demoModeEnabled { store.selectedTab = .settings } else { store.showBleSheet = true }
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "cup.and.saucer.fill").font(.system(size: 20)).foregroundStyle(store.isCoffeeReady ? tokens.accent : tokens.muted)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                    Circle().fill(store.isCoffeeReady ? tokens.ring : tokens.muted).frame(width: 8, height: 8).padding(6)
+                }
+                .background(tokens.panel).clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(store.tr("咖啡机", "Machine"))
+            Button {
+                if store.isScaleReady && !store.demoModeEnabled { store.selectedTab = .scale } else { store.showBleSheet = true }
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "scalemass.fill").font(.system(size: 20)).foregroundStyle(store.isScaleReady ? tokens.accent : tokens.muted)
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                    Circle().fill(store.isScaleReady ? tokens.ring : tokens.muted).frame(width: 8, height: 8).padding(6)
+                }
+                .background(tokens.panel).clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(store.tr("电子秤", "Scale"))
         }
     }
 }

@@ -413,6 +413,10 @@ struct CurveLibraryView: View {
         }
         .onAppear {
             selectedCurveId = store.activeCurveId
+            if let c = store.pendingEditorCurve { editingCurve = c; showEditor = true; store.pendingEditorCurve = nil }
+        }
+        .onChange(of: store.pendingEditorCurve) { c in
+            if let c { editingCurve = c; showEditor = true; store.pendingEditorCurve = nil }
         }
         .sheet(isPresented: $showEditor) {
             CustomCurveEditorSheet(initial: editingCurve) { saved in
@@ -508,6 +512,7 @@ struct CustomCurveEditorSheet: View {
     @State private var firstDurationSeconds: Int
     @State private var variableFlowLogic: Bool
     @State private var firstSegmentFlowMode: Bool
+    @State private var pressureLogic: Bool
     @State private var segmentCount: Int
     @State private var targets: [Int]
     @State private var segmentFlowMl: [Int]
@@ -527,6 +532,7 @@ struct CustomCurveEditorSheet: View {
         _firstDurationSeconds = State(initialValue: initial?.firstDurationSeconds ?? 5)
         _variableFlowLogic = State(initialValue: initial?.variableFlowLogic ?? false)
         _firstSegmentFlowMode = State(initialValue: initial?.firstSegmentFlowMode ?? false)
+        _pressureLogic = State(initialValue: initial?.pressureLogic ?? false)
         _segmentCount = State(initialValue: initial?.segmentCount ?? 3)
         _targets = State(initialValue: Array(((initial?.targets ?? [30, 90, 60, 0]) + [0, 0, 0, 0]).prefix(4)))
         _segmentFlowMl = State(initialValue: Array(((initial?.segmentFlowMl ?? [15, 35, 15, 0]) + [0, 0, 0, 0]).prefix(4)))
@@ -548,6 +554,7 @@ struct CustomCurveEditorSheet: View {
                         .onChange(of: variableFlowLogic) { isFlow in
                             if isFlow && segmentCount < 2 { segmentCount = 2 }
                         }
+                    Toggle(variableFlowLogic ? "变流逻辑：快速 Hs（关闭为慢速 Ls）" : "压力逻辑：跟随（关闭为恒压）", isOn: $pressureLogic)
                     if variableFlowLogic {
                         Toggle("第 1 段也使用流速目标（默认第 1 段按压力建压）", isOn: $firstSegmentFlowMode)
                     }
@@ -599,7 +606,7 @@ struct CustomCurveEditorSheet: View {
                             weightCompensationTenthsGram: weightCompTenthsG,
                             preinfusionSeconds: preinfusionSeconds,
                             temperatureC: temperatureC,
-                            pressureLogic: variableFlowLogic,
+                            pressureLogic: pressureLogic,
                             variableFlowLogic: variableFlowLogic,
                             firstSegmentFlowMode: variableFlowLogic && firstSegmentFlowMode,
                             segmentCount: segmentCount,

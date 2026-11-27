@@ -76,7 +76,19 @@ jobs:
             -derivedDataPath iosApp/build/SimDerivedData \
             CODE_SIGNING_ALLOWED=NO \
             build
+          echo "=== Swift unit tests (backup validation, attachments, AI engine, proposals) ==="
+          xcodebuild test \
+            -project iosApp/OpenHOYI.xcodeproj \
+            -scheme OpenHOYI \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "id=$SIM_UDID" \
+            -derivedDataPath iosApp/build/SimDerivedData \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee dist-unit-tests.log | grep -E "Test Case|error:|Executed|TEST (SUCCEEDED|FAILED)" | tail -n 120
+          grep -q "TEST SUCCEEDED" dist-unit-tests.log
           SIM_APP="iosApp/build/SimDerivedData/Build/Products/Debug-iphonesimulator/OpenHOYI.app"
+          # Screenshot-only: allow programmatic rotation on iPad (the shipped Release IPA keeps multitasking enabled).
+          /usr/libexec/PlistBuddy -c "Set :UIRequiresFullScreen true" "$SIM_APP/Info.plist"
           xcrun simctl install "$SIM_UDID" "$SIM_APP"
 
           # 1. Cold normal launch smoke test (no demo flag)
@@ -95,10 +107,10 @@ jobs:
 
           # 2. Capture representative 12.9"/13" iPad Pro landscape graphical UI screenshots
           mkdir -p dist/screenshots
-          for MODE in home lever extract curves beans history scale settings dark; do
+          for MODE in home lever extract curves beans history scale ai settings dark darkextract en large narrow portrait; do
             echo "Capturing screenshot for mode: $MODE"
             SIMCTL_CHILD_OPENHOYI_SCREENSHOT_MODE="$MODE" xcrun simctl launch "$SIM_UDID" io.openhoyi.ipad
-            sleep 3
+            sleep 5
             xcrun simctl io "$SIM_UDID" screenshot "dist/screenshots/ipad-pro-${MODE}.png"
             xcrun simctl terminate "$SIM_UDID" io.openhoyi.ipad || true
           done
@@ -141,6 +153,15 @@ jobs:
           zip -r -y OpenHOYI-iPadPro-12.9-graphical-candidate.ipa Payload
           unzip -l OpenHOYI-iPadPro-12.9-graphical-candidate.ipa | head -n 60
           ls -lh OpenHOYI-iPadPro-12.9-graphical-candidate.ipa
+
+      - name: Upload Swift unit test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenHOYI-swift-unit-test-log
+          path: dist-unit-tests.log
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Upload iPad Pro Graphical Screenshots
         uses: actions/upload-artifact@v4

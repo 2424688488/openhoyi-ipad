@@ -74,3 +74,35 @@ targets:
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-ObjC"
+
+  OpenHOYITests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: OpenHOYITests
+    dependencies:
+      - target: OpenHOYI
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: io.openhoyi.ipad.tests
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/OpenHOYI.app/OpenHOYI"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CODE_SIGNING_ALLOWED: NO
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/../shared-ios/build/XCFrameworks/release"
+
+schemes:
+  OpenHOYI:
+    build:
+      targets:
+        OpenHOYI: all
+        OpenHOYITests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - OpenHOYITests

@@ -38,7 +38,7 @@ struct HomeGraphicalDashboardView: View {
                             .font(.system(size: 15 * fs, weight: .medium))
                             .foregroundStyle(tokens.accent)
                             .padding(.horizontal, 14)
-                            .frame(minHeight: 44)
+                            .frame(minHeight: 48)
                             .background(store.showLeverPopover ? tokens.activeFill : Color.clear)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                         }
@@ -53,7 +53,7 @@ struct HomeGraphicalDashboardView: View {
                                 .font(.system(size: 15 * fs, weight: .medium))
                                 .foregroundStyle(tokens.accent)
                                 .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
+                                .frame(minHeight: 48)
                         }
                         .buttonStyle(.plain)
                     }
@@ -120,7 +120,8 @@ struct HomeGraphicalDashboardView: View {
                                 Text(store.tr("分享与导入", "Share & Import"))
                                     .font(.system(size: 15 * fs, weight: .medium))
                                     .foregroundStyle(tokens.accent)
-                                    .frame(minHeight: 44)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 48)
                             }
                             .buttonStyle(.plain)
 
@@ -130,7 +131,8 @@ struct HomeGraphicalDashboardView: View {
                                 Text(store.tr("曲线库", "Library"))
                                     .font(.system(size: 15 * fs, weight: .medium))
                                     .foregroundStyle(tokens.accent)
-                                    .frame(minHeight: 44)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 48)
                             }
                             .buttonStyle(.plain)
                         }
@@ -158,7 +160,7 @@ struct HomeGraphicalDashboardView: View {
                                     .font(.system(size: 14 * fs, weight: .bold))
                                     .foregroundStyle(tokens.accent)
                                     .padding(.horizontal, 16)
-                                    .frame(minHeight: 42)
+                                    .frame(minHeight: 48)
                                     .background(tokens.activeFill)
                                     .clipShape(RoundedRectangle(cornerRadius: 10))
                             }
@@ -170,53 +172,11 @@ struct HomeGraphicalDashboardView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 14))
                         .overlay(RoundedRectangle(cornerRadius: 14).stroke(tokens.line, lineWidth: 1))
 
-                        // 5 Horizontal Graphical Quick Slot Cards
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5), spacing: 10) {
-                            ForEach(1...5, id: \.self) { slot in
-                                let curve = store.curveForQuickSlot(slot)
-                                let selected = store.activeSlot == slot
-                                Button {
-                                    store.activeSlot = slot
-                                    if let c = curve { store.activeCurveId = c.id }
-                                    inspectingSlot = slot
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 10) {
-                                        Text(en ? "Slot \(slot)" : "槽位 \(slot)")
-                                            .font(.system(size: 13 * fs, weight: .regular))
-                                            .foregroundStyle(tokens.muted)
-
-                                        if let c = curve {
-                                            CurveStagesMiniBarView(
-                                                curve: c,
-                                                barColor: tokens.plotBlue,
-                                                lineColor: tokens.line
-                                            )
-                                            Text(c.name)
-                                                .font(.system(size: 14 * fs, weight: .semibold))
-                                                .foregroundStyle(tokens.accent)
-                                                .multilineTextAlignment(.center)
-                                                .lineLimit(2)
-                                                .frame(maxWidth: .infinity, minHeight: 34)
-                                        } else {
-                                            Spacer()
-                                            Text(store.tr("未设置", "Empty"))
-                                                .font(.caption)
-                                                .foregroundStyle(tokens.muted)
-                                                .frame(maxWidth: .infinity)
-                                        }
-                                    }
-                                    .padding(12)
-                                    .frame(minHeight: 122)
-                                    .background(selected ? tokens.activeFill : tokens.paper)
-                                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 14)
-                                            .stroke(selected ? tokens.accent : tokens.line, lineWidth: selected ? 1.5 : 1)
-                                    )
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                            }
+                        // 5 Graphical Quick Slot Cards (5 columns in Landscape, adaptive 3 columns in Narrow/Portrait)
+                        ViewThatFits(in: .horizontal) {
+                            quickSlotsGrid(columnsCount: 5, tokens: tokens, fs: fs, en: en)
+                                .frame(minWidth: 880)
+                            quickSlotsGrid(columnsCount: 3, tokens: tokens, fs: fs, en: en)
                         }
                     }
                 }
@@ -378,6 +338,56 @@ struct HomeGraphicalDashboardView: View {
         )
     }
 
+    private func quickSlotsGrid(columnsCount: Int, tokens: OhThemeTokens, fs: CGFloat, en: Bool) -> some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: columnsCount), spacing: 10) {
+            ForEach(1...5, id: \.self) { slot in
+                let curve = store.curveForQuickSlot(slot)
+                let selected = store.activeSlot == slot
+                Button {
+                    store.activeSlot = slot
+                    if let c = curve { store.activeCurveId = c.id }
+                    inspectingSlot = slot
+                } label: {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(en ? "Slot \(slot)" : "槽位 \(slot)")
+                            .font(.system(size: 13 * fs, weight: .regular))
+                            .foregroundStyle(tokens.muted)
+
+                        if let c = curve {
+                            CurveStagesMiniBarView(
+                                curve: c,
+                                barColor: tokens.plotBlue,
+                                lineColor: tokens.line
+                            )
+                            Text(c.name)
+                                .font(.system(size: 14 * fs, weight: .semibold))
+                                .foregroundStyle(tokens.accent)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                        } else {
+                            Spacer()
+                            Text(store.tr("未设置", "Empty"))
+                                .font(.caption)
+                                .foregroundStyle(tokens.muted)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .padding(12)
+                    .frame(minHeight: 122)
+                    .background(selected ? tokens.activeFill : tokens.paper)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(selected ? tokens.accent : tokens.line, lineWidth: selected ? 1.5 : 1)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     private func matchingQuickSlot(for shot: ExtractionRecord?) -> Int? {
         guard let shot, let fp = shot.curveFingerprint, (1...5).contains(shot.slot),
               let current = store.curveForQuickSlot(shot.slot),
@@ -411,7 +421,8 @@ struct LeverSettingsPopoverCard: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 14 * fs, weight: .semibold))
                         .foregroundStyle(tokens.muted)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 48, height: 48)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -554,9 +565,9 @@ struct SlotStartInspectionSheet: View {
                             dismiss()
                         }
                     } label: {
-                        Label("确认开始萃取", systemImage: "play.fill")
+                        Label(store.tr("确认开始萃取", "Confirm & Start"), systemImage: "play.fill")
                             .font(.headline)
-                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .frame(maxWidth: .infinity, minHeight: 48)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)

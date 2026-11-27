@@ -82,7 +82,7 @@ struct MainSplitView: View {
                             } label: {
                                 Text(store.isCoffeeReady ? store.tr("设备状态", "Status") : store.tr("连接", "Connect"))
                                     .font(.system(size: 13 * fs, weight: .medium))
-                                    .frame(maxWidth: .infinity, minHeight: 42)
+                                    .frame(maxWidth: .infinity, minHeight: 48)
                                     .background(tokens.stableSurface)
                                     .foregroundStyle(tokens.ink)
                                     .clipShape(RoundedRectangle(cornerRadius: 9))
@@ -118,7 +118,7 @@ struct MainSplitView: View {
                             } label: {
                                 Text(store.isScaleReady && !store.demoModeEnabled ? store.tr("断开", "Disconnect") : store.tr("连接", "Connect"))
                                     .font(.system(size: 13 * fs, weight: .medium))
-                                    .frame(maxWidth: .infinity, minHeight: 42)
+                                    .frame(maxWidth: .infinity, minHeight: 48)
                                     .background(tokens.stableSurface)
                                     .foregroundStyle(tokens.ink)
                                     .clipShape(RoundedRectangle(cornerRadius: 9))
@@ -154,7 +154,8 @@ struct MainSplitView: View {
                             }
                             .font(.system(size: 13 * fs, weight: .bold))
                             .foregroundStyle(tokens.accent)
-                            .frame(minHeight: 36)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 48)
                         }
                         .padding(.horizontal, 20)
                         .padding(.vertical, 8)

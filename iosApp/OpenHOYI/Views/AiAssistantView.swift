@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import UniformTypeIdentifiers
 
 struct AiAssistantView: View {
@@ -6,8 +7,8 @@ struct AiAssistantView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var inputText = ""
-    @State private var attachmentNote: String? = nil
-    @State private var attachmentFilename: String? = nil
+    @State private var stagedAttachments: [PreparedAiAttachment] = []
+    @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var showKeySheet = false
     @State private var showFilePicker = false
 
@@ -30,19 +31,19 @@ struct AiAssistantView: View {
                     Button {
                         showKeySheet = true
                     } label: {
-                        Label(store.tr("API 密钥设置", "API Key"), systemImage: "key.fill")
+                        Label(store.tr("API 密钥（系统钥匙串保护）", "API Key (Keychain)"), systemImage: "key.fill")
                             .font(.system(size: 14 * fs, weight: .semibold))
                             .padding(.horizontal, 14)
-                            .frame(minHeight: 42)
+                            .frame(minHeight: 48)
                             .background(tokens.stableSurface)
                             .foregroundStyle(tokens.accent)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(tokens.line, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(tokens.line, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 22)
-                .padding(.vertical, 14)
+                .padding(.vertical, 12)
                 .background(tokens.paper)
                 .overlay(alignment: .bottom) {
                     Rectangle().fill(tokens.line).frame(height: 1)
@@ -53,8 +54,8 @@ struct AiAssistantView: View {
                         Text(store.tr("使用前授权说明", "Privacy & Consent"))
                             .font(.system(size: 16 * fs, weight: .bold))
                             .foregroundStyle(tokens.ink)
-                        Text(store.tr("开启 HOYI.AI 后，仅在你主动发送消息（或勾选自动复盘）时将相关文本发送至 DeepSeek 接口，费用由你填写的账号承担。AI 生成的任何配方都必须经过你手动确认才会保存到曲线库，绝不会自动触发咖啡机动作。",
-                                      "Messages and selected context are sent to your DeepSeek API account. AI never triggers machine actions."))
+                        Text(store.tr("开启 HOYI.AI 后，仅在你主动发送消息（或勾选自动复盘）时将相关文本/已脱敏压缩图片发送至 DeepSeek 接口，费用由你填写的账号承担。API 密钥加密保存在系统钥匙串中，不写入备份文件。AI 生成的任何配方都必须经过你手动确认才会保存到曲线库，绝不会自动触发咖啡机动作。",
+                                      "Messages and selected context/attachments are sent to your DeepSeek API account. API Key is stored in iOS Keychain and excluded from backups."))
                             .font(.system(size: 14 * fs))
                             .foregroundStyle(tokens.muted)
                         Button {
@@ -64,7 +65,7 @@ struct AiAssistantView: View {
                             Text(store.tr("我已知悉并同意启用", "Agree & Enable"))
                                 .font(.system(size: 14 * fs, weight: .bold))
                                 .padding(.horizontal, 18)
-                                .frame(minHeight: 44)
+                                .frame(minHeight: 48)
                                 .background(tokens.accent)
                                 .foregroundStyle(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -82,11 +83,11 @@ struct AiAssistantView: View {
                     LazyVStack(alignment: .leading, spacing: 14) {
                         if store.aiMessages.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
-                                Text(store.tr("你可以直接提问：", "Try asking:"))
+                                Text(store.tr("你可以直接提问或附带图片/文档：", "Try asking or attaching photos/files:"))
                                     .font(.system(size: 15 * fs, weight: .bold))
                                     .foregroundStyle(tokens.ink)
-                                Text(store.tr("• 帮我复盘刚刚那杯萃取流速偏快的原因\n• 针对花香型埃塞浅烘豆生成一条 93°C 变流四段配方\n• 附带豆袋文字或旧配方文件让 AI 调整参数",
-                                              "• Review my latest shot\n• Suggest a 4-stage light roast profile"))
+                                Text(store.tr("• 拍照/选择豆袋或曲线截图（自动去除定位元数据并压缩），让 AI 生成对应配方\n• 附带 TXT / CSV / JSON / PDF 烘焙或冲煮记录协助复盘\n• 询问流速偏快、通道效应或预浸泡调整建议",
+                                              "• Attach a bean bag photo, curve screenshot, or TXT/JSON/PDF note\n• Review your latest shot and refine grind or stages"))
                                     .font(.system(size: 14 * fs))
                                     .lineSpacing(4)
                                     .foregroundStyle(tokens.muted)
@@ -101,8 +102,8 @@ struct AiAssistantView: View {
                         ForEach(store.aiMessages) { msg in
                             VStack(alignment: msg.role == .user ? .trailing : .leading, spacing: 8) {
                                 if let att = msg.attachmentSummary {
-                                    Text("📎 \(store.tr("已附带参考文本", "Attached context"))（\(att.count) 字）")
-                                        .font(.system(size: 12 * fs))
+                                    Text(att)
+                                        .font(.system(size: 12 * fs, weight: .medium))
                                         .foregroundStyle(tokens.muted)
                                 }
                                 Text(msg.content)
@@ -121,7 +122,7 @@ struct AiAssistantView: View {
                                         Label(store.tr("AI 配方提案：\(proposed.name)", "Proposed Curve: \(proposed.name)"), systemImage: "wand.and.stars")
                                             .font(.system(size: 16 * fs, weight: .bold))
                                             .foregroundStyle(tokens.ink)
-                                        Text("\(proposed.temperatureC)°C · 总水量 \(proposed.flowMl)mL · 预浸泡 \(proposed.preinfusionSeconds)s · \(proposed.variableFlowLogic ? "变流" : "变压")")
+                                        Text("\(proposed.temperatureC)°C · 总水量 \(proposed.flowMl)mL · 预浸泡 \(proposed.preinfusionSeconds)s · \(proposed.variableFlowLogic ? store.tr("变流", "Flow") : store.tr("变压", "Pressure"))")
                                             .font(.system(size: 13 * fs))
                                             .foregroundStyle(tokens.muted)
                                         Button {
@@ -131,7 +132,7 @@ struct AiAssistantView: View {
                                             Text(store.tr("确认保存到自定义曲线库", "Save to Custom Curves"))
                                                 .font(.system(size: 14 * fs, weight: .bold))
                                                 .padding(.horizontal, 16)
-                                                .frame(minHeight: 42)
+                                                .frame(minHeight: 48)
                                                 .background(tokens.accent)
                                                 .foregroundStyle(.white)
                                                 .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -150,32 +151,78 @@ struct AiAssistantView: View {
                     .padding(22)
                 }
 
-                if let fname = attachmentFilename {
-                    HStack {
-                        Label("已附加：\(fname)", systemImage: "paperclip")
-                            .font(.system(size: 13 * fs, weight: .medium))
-                            .foregroundStyle(tokens.accent)
-                        Spacer()
-                        Button("移除") {
-                            attachmentFilename = nil
-                            attachmentNote = nil
+                // Staged Attachments Bar (Up to 3: Image / Text / PDF)
+                if !stagedAttachments.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(stagedAttachments) { item in
+                                HStack(spacing: 8) {
+                                    Text(item.summaryLabel)
+                                        .font(.system(size: 13 * fs, weight: .medium))
+                                        .foregroundStyle(tokens.ink)
+                                    Button {
+                                        stagedAttachments.removeAll { $0.id == item.id }
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .foregroundStyle(tokens.muted)
+                                            .frame(width: 48, height:  48)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .padding(.leading, 12)
+                                .padding(.trailing, 6)
+                                .frame(minHeight: 48)
+                                .background(tokens.stableSurface)
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(tokens.accent, lineWidth: 1))
+                            }
                         }
-                        .font(.system(size: 12 * fs))
-                        .foregroundStyle(tokens.muted)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 8)
                     }
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 6)
                     .background(tokens.activeFill)
                 }
 
-                // Composer Bar
+                // Composer Bar (Touch Targets >= 48pt)
                 HStack(spacing: 10) {
+                    PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                        Image(systemName: "photo.badge.plus")
+                            .font(.system(size: 18 * fs, weight: .semibold))
+                            .frame(width: 48, height: 48)
+                            .background(tokens.stableSurface)
+                            .foregroundStyle(tokens.accent)
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(tokens.line, lineWidth: 1))
+                    }
+                    .onChange(of: selectedPhotoItem) { newItem in
+                        guard let newItem else { return }
+                        Task {
+                            if stagedAttachments.count >= AiAttachmentProcessor.maxAttachments {
+                                store.showBanner(store.tr("单次最多附带 3 个附件", "Up to 3 attachments per message"))
+                                return
+                            }
+                            if let data = try? await newItem.loadTransferable(type: Data.self) {
+                                do {
+                                    let att = try AiAttachmentProcessor.prepareImage(rawData: data, filename: "photo.jpg")
+                                    stagedAttachments.append(att)
+                                } catch {
+                                    store.showBanner(error.localizedDescription)
+                                }
+                            }
+                            selectedPhotoItem = nil
+                        }
+                    }
+
                     Button {
-                        showFilePicker = true
+                        if stagedAttachments.count >= AiAttachmentProcessor.maxAttachments {
+                            store.showBanner(store.tr("单次最多附带 3 个附件", "Up to 3 attachments per message"))
+                        } else {
+                            showFilePicker = true
+                        }
                     } label: {
                         Image(systemName: "paperclip")
                             .font(.system(size: 18 * fs, weight: .semibold))
-                            .frame(width: 46, height: 46)
+                            .frame(width: 48, height: 48)
                             .background(tokens.stableSurface)
                             .foregroundStyle(tokens.accent)
                             .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -183,10 +230,10 @@ struct AiAssistantView: View {
                     }
                     .buttonStyle(.plain)
 
-                    TextField(store.tr("输入萃取问题或想要的咖啡风味...", "Ask about extraction or recipe..."), text: $inputText)
+                    TextField(store.tr("输入萃取问题，或附带图片/文档分析...", "Ask about extraction or attach photo/file..."), text: $inputText)
                         .font(.system(size: 15 * fs))
                         .padding(.horizontal, 14)
-                        .frame(minHeight: 46)
+                        .frame(minHeight: 48)
                         .background(tokens.stableSurface)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                         .overlay(RoundedRectangle(cornerRadius: 12).stroke(tokens.line, lineWidth: 1))
@@ -196,18 +243,18 @@ struct AiAssistantView: View {
                         submit()
                     } label: {
                         if store.isAiSending {
-                            ProgressView().frame(width: 84, height: 46)
+                            ProgressView().frame(width: 88, height: 48)
                         } else {
                             Text(store.tr("发送", "Send"))
                                 .font(.system(size: 15 * fs, weight: .bold))
-                                .frame(width: 84, height: 46)
+                                .frame(width: 88, height: 48)
                                 .background(tokens.accent)
                                 .foregroundStyle(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
                     }
                     .buttonStyle(.plain)
-                    .disabled(store.isAiSending || inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(store.isAiSending || (inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && stagedAttachments.isEmpty))
                 }
                 .padding(16)
                 .background(tokens.paper)
@@ -248,7 +295,7 @@ struct AiAssistantView: View {
                 ))
                 .font(.system(size: 14 * fs, weight: .semibold))
 
-                Text(store.tr("开启后，正常完成的萃取会在历史详情中自动附上简短复盘建议。", "Automatically attaches brief AI advice to completed shots."))
+                Text(store.tr("开启后，正常完成的萃取会在历史详情中自动附上简短复盘建议（不会随历史压缩包导出）。", "Attaches brief AI advice to completed shots (never exported in history ZIP)."))
                     .font(.system(size: 12 * fs))
                     .foregroundStyle(tokens.muted)
 
@@ -260,7 +307,7 @@ struct AiAssistantView: View {
                 } label: {
                     Text(store.tr("清空对话记录", "Clear Chat"))
                         .font(.system(size: 14 * fs, weight: .semibold))
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .frame(maxWidth: .infinity, minHeight: 48)
                         .background(tokens.stableSurface)
                         .foregroundStyle(tokens.dangerStop)
                         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -278,37 +325,47 @@ struct AiAssistantView: View {
         .sheet(isPresented: $showKeySheet) {
             NavigationStack {
                 Form {
-                    Section("DeepSeek 接口配置") {
+                    Section(store.tr("DeepSeek 接口配置（密钥存入系统钥匙串）", "DeepSeek Configuration (Stored in Keychain)")) {
                         SecureField("输入 API Key（sk-...）", text: Binding(
                             get: { store.deepSeek.apiKey },
                             set: { store.deepSeek.apiKey = $0; store.persistState() }
                         ))
-                        Picker("模型", selection: Binding(
+                        Picker(store.tr("模型", "Model"), selection: Binding(
                             get: { store.deepSeek.model },
                             set: { store.deepSeek.model = $0; store.persistState() }
                         )) {
-                            Text("deepseek-chat（推荐）").tag("deepseek-chat")
-                            Text("deepseek-reasoner（深度推理）").tag("deepseek-reasoner")
+                            Text("deepseek-chat").tag("deepseek-chat")
+                            Text("deepseek-reasoner").tag("deepseek-reasoner")
                         }
                     }
                 }
-                .navigationTitle("DeepSeek 设置")
+                .navigationTitle(store.tr("DeepSeek 设置", "DeepSeek Settings"))
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { showKeySheet = false }
+                        Button(store.tr("完成", "Done")) { showKeySheet = false }
                     }
                 }
             }
             .frame(minWidth: 460, minHeight: 300)
         }
-        .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.plainText, .json]) { res in
+        .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.plainText, .json, .commaSeparatedText, .pdf, .image]) { res in
             if case let .success(url) = res {
                 let ok = url.startAccessingSecurityScopedResource()
                 defer { if ok { url.stopAccessingSecurityScopedResource() } }
-                if let data = try? Data(contentsOf: url),
-                   let str = String(data: data.prefix(12000), encoding: .utf8) {
-                    attachmentFilename = url.lastPathComponent
-                    attachmentNote = str
+                guard let data = try? Data(contentsOf: url) else { return }
+                let ext = url.pathExtension.lowercased()
+                do {
+                    let att: PreparedAiAttachment
+                    if ["jpg", "jpeg", "png", "webp", "heic"].contains(ext) {
+                        att = try AiAttachmentProcessor.prepareImage(rawData: data, filename: url.lastPathComponent)
+                    } else if ext == "pdf" {
+                        att = try AiAttachmentProcessor.preparePdf(rawData: data, filename: url.lastPathComponent)
+                    } else {
+                        att = try AiAttachmentProcessor.prepareText(rawData: data, filename: url.lastPathComponent, ext: ext.isEmpty ? "txt" : ext)
+                    }
+                    stagedAttachments.append(att)
+                } catch {
+                    store.showBanner(error.localizedDescription)
                 }
             }
         }
@@ -316,10 +373,9 @@ struct AiAssistantView: View {
 
     private func submit() {
         let prompt = inputText
-        let note = attachmentNote
+        let atts = stagedAttachments
         inputText = ""
-        attachmentNote = nil
-        attachmentFilename = nil
-        Task { await store.sendAiPrompt(prompt, attachmentNote: note) }
+        stagedAttachments.removeAll()
+        Task { await store.sendAiPrompt(prompt, attachments: atts) }
     }
 }

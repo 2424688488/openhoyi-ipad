@@ -614,6 +614,10 @@ struct DeepSeekSettings: Codable, Equatable {
     var includeMachineState: Bool = true
     var includeActiveCurve: Bool = true
     var includeRecentHistory: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case model, userConsented, autoReviewAfterShot, includeMachineState, includeActiveCurve, includeRecentHistory
+    }
 }
 
 struct AiChatMessage: Identifiable, Codable, Equatable {

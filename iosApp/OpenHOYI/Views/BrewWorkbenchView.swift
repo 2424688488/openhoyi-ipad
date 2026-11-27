@@ -357,7 +357,7 @@ struct BrewWorkbenchView: View {
                     }
                     .font(.system(size: 13 * fs, weight: .bold))
                     .padding(.horizontal, 12)
-                    .frame(minHeight: 42)
+                    .frame(minHeight: 48)
                     .background(tokens.stableSurface)
                     .foregroundStyle(tokens.accent)
                     .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -384,7 +384,7 @@ struct BrewWorkbenchView: View {
                             }
                             .font(.system(size: 13 * fs, weight: .semibold))
                             .padding(.horizontal, 12)
-                            .frame(minHeight: 42)
+                            .frame(minHeight: 48)
                             .background(tokens.stableSurface)
                             .foregroundStyle(tokens.dangerStop)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -395,7 +395,7 @@ struct BrewWorkbenchView: View {
                             }
                             .font(.system(size: 13 * fs, weight: .semibold))
                             .padding(.horizontal, 12)
-                            .frame(minHeight: 42)
+                            .frame(minHeight: 48)
                             .background(tokens.activeFill)
                             .foregroundStyle(tokens.accent)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -427,7 +427,7 @@ struct BrewWorkbenchView: View {
                     }
                     .font(.system(size: 13 * fs, weight: .semibold))
                     .foregroundStyle(tokens.accent)
-                    .frame(minHeight: 40)
+                    .frame(minHeight: 48)
                 }
             }
             .padding(16)

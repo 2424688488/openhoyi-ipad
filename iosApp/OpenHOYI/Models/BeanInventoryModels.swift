@@ -231,6 +231,14 @@ final class BeanInventoryEngine {
         return try? enc.encode(env)
     }
 
+    static func validateEventsInMemory(_ events: [BeanInventoryEvent]) throws -> [BeanBatchBalance] {
+        try replay(events: events)
+    }
+
+    static func hashEvents(_ events: [BeanInventoryEvent]) -> String {
+        computeHash(events: events)
+    }
+
     private func commit(event: BeanInventoryEvent, storageURL: URL) throws -> BeanInventoryEvent {
         let candidateEvents = events + [event]
         let nextBatches = try Self.replay(events: candidateEvents)

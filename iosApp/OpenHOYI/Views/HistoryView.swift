@@ -42,7 +42,7 @@ struct HistoryView: View {
                         } label: {
                             Text(seg.1)
                                 .font(.system(size: 13 * fs, weight: active ? .bold : .medium))
-                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .frame(maxWidth: .infinity, minHeight: 48)
                                 .background(active ? tokens.activeFill : tokens.stableSurface)
                                 .foregroundStyle(active ? tokens.accent : tokens.muted)
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -61,7 +61,7 @@ struct HistoryView: View {
                     } label: {
                         Label(store.tr("导入文件", "Import"), systemImage: "square.and.arrow.down")
                             .font(.system(size: 13 * fs, weight: .semibold))
-                            .frame(maxWidth: .infinity, minHeight: 42)
+                            .frame(maxWidth: .infinity, minHeight: 48)
                             .background(tokens.stableSurface)
                             .foregroundStyle(tokens.ink)
                             .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -73,7 +73,7 @@ struct HistoryView: View {
                         ShareLink(item: zipUrl) {
                             Label(store.tr("导出 ZIP", "Export ZIP"), systemImage: "doc.zipper")
                                 .font(.system(size: 13 * fs, weight: .bold))
-                                .frame(maxWidth: .infinity, minHeight: 42)
+                                .frame(maxWidth: .infinity, minHeight: 48)
                                 .background(tokens.accent)
                                 .foregroundStyle(.white)
                                 .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -470,7 +470,7 @@ struct HistoryView: View {
                 Text(label).font(.system(size: 12 * fs, weight: .semibold))
             }
             .padding(.horizontal, 12)
-            .frame(minHeight: 36)
+            .frame(minHeight: 48)
             .background(isOn.wrappedValue ? color.opacity(0.14) : tokens.paper)
             .foregroundStyle(isOn.wrappedValue ? tokens.ink : tokens.muted)
             .clipShape(Capsule())

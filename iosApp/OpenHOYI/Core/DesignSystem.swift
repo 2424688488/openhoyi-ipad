@@ -239,7 +239,7 @@ struct GraphicalBoilerDialView: View {
                 Text(label)
                     .font(.system(size: 14 * fontScale, weight: .medium))
                     .padding(.horizontal, 18)
-                    .frame(minHeight: 44)
+                    .frame(minHeight: 48)
                     .background(heatingOn == true ? tokens.activeFill : tokens.stableSurface)
                     .foregroundStyle(heatingOn == true ? tokens.accent : tokens.muted)
                     .clipShape(Capsule())

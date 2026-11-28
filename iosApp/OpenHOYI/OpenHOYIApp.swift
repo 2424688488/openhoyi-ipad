@@ -24,6 +24,7 @@ struct OpenHOYIApp: App {
             .onAppear {
                 requestOrientationIfScreenshotMode()
                 activateRememberedConnections()
+                updateExtractionScreenAwake()
             }
             .onChange(of: scenePhase) { phase in
                 if phase == .active { activateRememberedConnections() }
@@ -31,6 +32,7 @@ struct OpenHOYIApp: App {
             .onChange(of: store.appearance.autoReconnectEnabled) { enabled in
                 if enabled { activateRememberedConnections() }
             }
+            .onChange(of: store.isExtracting) { _ in updateExtractionScreenAwake() }
         }
     }
 
@@ -41,6 +43,13 @@ struct OpenHOYIApp: App {
         // Start the central only after a window exists. The session ticker retains
         // the saved-device, credential and connection-state gates for reconnecting.
         store.activateBluetoothIfNeeded()
+    }
+
+    private func updateExtractionScreenAwake() {
+        // iPadOS may suspend foreground timers after automatic screen locking.
+        // Keep an active shot visible; manual locking/background operation still
+        // requires separate real-device validation and is never claimed by this.
+        UIApplication.shared.isIdleTimerDisabled = store.isExtracting
     }
 
     private func requestOrientationIfScreenshotMode() {

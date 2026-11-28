@@ -33,7 +33,7 @@ struct BrewStopFooter: View {
                 .font(.system(size: 15 * store.fontScale, weight: .bold))
             Text(store.recoveryStopRequiresLever
                  ? store.tr("请在咖啡机上使用拨杆停止，再核对状态", "Use the machine lever to stop, then verify the state")
-                 : store.tr("切换页面后仍可随时停止", "Stop remains available on every page"))
+                 : store.tr("萃取时请保持应用前台；切换应用内页面仍可停止", "Keep the app in the foreground while brewing; Stop remains available on every page"))
                 .font(.system(size: 12 * store.fontScale))
                 .foregroundStyle(tokens.muted)
         }

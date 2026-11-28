@@ -524,6 +524,10 @@ final class OpenHoyiStore: ObservableObject {
     }
 
     func tareScale() {
+        guard pendingShotIntent == nil, !controlRecoveryReadFailed else {
+            showBanner(tr("请先核对上次萃取是否已停水，再手动去皮", "Verify the previous shot stopped before manually taring"))
+            return
+        }
         if demoModeEnabled {
             scaleWeightG = 0.0
             tareStateName = "CONFIRMED"

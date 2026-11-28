@@ -304,6 +304,10 @@ final class OpenHoyiStore: ObservableObject {
             ]
         case "settings": selectedTab = .settings
         case "narrow", "portrait": selectedTab = .home
+        case "narrowcurves": selectedTab = .curves
+        case "narrowbeans": selectedTab = .beans
+        case "narrowhistory": selectedTab = .history
+        case "narrowstart": appearance.fontScale = .large; selectedTab = .home
         case "en": appearance.language = .en; selectedTab = .home
         case "large": appearance.fontScale = .large; selectedTab = .extract
             if let c = activeCurve { startDemoExtraction(curve: c, prefillMidShot: true) }

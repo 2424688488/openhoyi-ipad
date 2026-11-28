@@ -10,7 +10,7 @@ struct OpenHOYIApp: App {
     var body: some Scene {
         WindowGroup {
             Group {
-                if screenshotMode == "narrow" {
+                if screenshotMode?.hasPrefix("narrow") == true {
                     // Simulates a Slide Over / narrow multitasking window for layout review.
                     MainSplitView().frame(width: 520).frame(maxWidth: .infinity)
                 } else {

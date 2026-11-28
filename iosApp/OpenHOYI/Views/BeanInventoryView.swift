@@ -25,9 +25,14 @@ struct BeanInventoryView: View {
         let tokens = store.tokens(colorScheme: colorScheme)
         let fs = store.fontScale
 
+        GeometryReader { geometry in
+        let wide = geometry.size.width >= 900
+        let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        let headerLayout = geometry.size.width >= 700 ? AnyLayout(HStackLayout(spacing: 16)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+        let detailLayout = geometry.size.width - (wide ? 400 : 0) >= 720 ? AnyLayout(HStackLayout(alignment: .top, spacing: 12)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
         VStack(spacing: 0) {
             // Top Summary Bar (Matches Codex 08-豆子库存-离线预览.png)
-            HStack(spacing: 16) {
+            headerLayout {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(store.tr("咖啡豆库存与批次台账", "Coffee Bean Inventory"))
                         .font(.system(size: 21 * fs, weight: .bold))
@@ -38,8 +43,8 @@ struct BeanInventoryView: View {
                         .monospacedDigit()
                         .foregroundStyle(tokens.muted)
                 }
-                Spacer()
-
+                if geometry.size.width >= 700 { Spacer() }
+                HStack(spacing: 12) {
                 if let url = store.exportBeanInventoryURL() {
                     ShareLink(item: url) {
                         Label(store.tr("导出库存", "Export"), systemImage: "square.and.arrow.up")
@@ -67,6 +72,7 @@ struct BeanInventoryView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
                 .buttonStyle(.plain)
+                }
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 14)
@@ -75,7 +81,7 @@ struct BeanInventoryView: View {
                 Rectangle().fill(tokens.line).frame(height: 1)
             }
 
-            HStack(spacing: 0) {
+            layout {
                 // Left Column: Pending Dose Card + Batch List
                 VStack(spacing: 12) {
                     if let warn = store.beanCorruptionWarning {
@@ -181,7 +187,9 @@ struct BeanInventoryView: View {
                     }
                 }
                 .padding(.top, 14)
-                .frame(width: 400)
+                .frame(width: wide ? 400 : nil)
+                .frame(maxWidth: wide ? nil : .infinity)
+                .frame(height: wide ? nil : min(340, geometry.size.height * 0.4))
                 .background(tokens.paper)
                 .overlay(alignment: .trailing) {
                     Rectangle().fill(tokens.line).frame(width: 1)
@@ -192,7 +200,7 @@ struct BeanInventoryView: View {
                     if let item = selectedBatch {
                         VStack(alignment: .leading, spacing: 18) {
                             // Batch Header + Same-Bean New Batch + Adjust Stock
-                            HStack(alignment: .top) {
+                            detailLayout {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(item.batch.bean.name)
                                         .font(.system(size: 24 * fs, weight: .bold))
@@ -288,6 +296,7 @@ struct BeanInventoryView: View {
                 .frame(maxWidth: .infinity)
             }
         }
+        }
         .sheet(isPresented: $showAddSheet) {
             AddBeanBatchSheet(presetBean: presetSameBean) { name, roaster, grams, purchased, roasted, opened, notes in
                 store.addBeanBatch(
@@ -326,7 +335,6 @@ struct BeanInventoryView: View {
                     }
                 }
             }
-            .frame(minWidth: 460, minHeight: 280)
         }
     }
 
@@ -598,6 +606,5 @@ private struct AddBeanBatchSheet: View {
                 }
             }
         }
-        .frame(minWidth: 520, minHeight: 520)
     }
 }

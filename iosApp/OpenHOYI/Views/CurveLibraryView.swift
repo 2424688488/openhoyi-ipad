@@ -37,7 +37,12 @@ struct CurveLibraryView: View {
         let tokens = store.tokens(colorScheme: colorScheme)
         let fs = store.fontScale
 
-        HStack(spacing: 0) {
+        GeometryReader { geometry in
+        let wide = geometry.size.width >= 900
+        let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        let detailWide = geometry.size.width - (wide ? 410 : 0) >= 720
+        let detailLayout = detailWide ? AnyLayout(HStackLayout(alignment: .top, spacing: 12)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+        layout {
             // Left Browser Column
             VStack(spacing: 12) {
                 HStack(spacing: 8) {
@@ -177,7 +182,9 @@ struct CurveLibraryView: View {
                     }
                 }
             }
-            .frame(width: 410)
+            .frame(width: wide ? 410 : nil)
+            .frame(maxWidth: wide ? nil : .infinity)
+            .frame(height: wide ? nil : min(380, geometry.size.height * 0.48))
             .background(tokens.paper)
             .overlay(alignment: .trailing) {
                 Rectangle().fill(tokens.line).frame(width: 1)
@@ -187,7 +194,7 @@ struct CurveLibraryView: View {
             ScrollView {
                 if let curve = selectedCurve, filter != "legacy" {
                     VStack(alignment: .leading, spacing: 18) {
-                        HStack(alignment: .top) {
+                        detailLayout {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(curve.name)
                                     .font(.system(size: 24 * fs, weight: .bold))
@@ -233,7 +240,7 @@ struct CurveLibraryView: View {
                         // Target Curve Preview Chart
                         let pts = curve.previewPoints()
                         VStack(alignment: .leading, spacing: 10) {
-                            HStack {
+                            detailLayout {
                                 Text(store.tr("分段目标轨迹预览", "Stage Target Profile"))
                                     .font(.system(size: 16 * fs, weight: .bold))
                                     .foregroundStyle(tokens.ink)
@@ -265,7 +272,7 @@ struct CurveLibraryView: View {
                             Text(store.tr("绑定到首页 5 个快捷槽位", "Assign to Home Quick Slots"))
                                 .font(.system(size: 16 * fs, weight: .bold))
                                 .foregroundStyle(tokens.ink)
-                            HStack(spacing: 10) {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 10)], spacing: 10) {
                                 ForEach(0..<5, id: \.self) { idx in
                                     let bound = idx < store.quickSlotIds.count && store.quickSlotIds[idx] == curve.id
                                     Button {
@@ -286,7 +293,7 @@ struct CurveLibraryView: View {
 
                             Divider()
 
-                            HStack {
+                            detailLayout {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(store.tr("写入咖啡机机身拨杆配方槽位", "Save to Machine Lever Slot"))
                                         .font(.system(size: 14 * fs, weight: .semibold))
@@ -296,17 +303,19 @@ struct CurveLibraryView: View {
                                         .foregroundStyle(tokens.muted)
                                 }
                                 Spacer()
+                                HStack(spacing: 8) {
                                 ForEach(1...5, id: \.self) { slot in
                                     Button("\(slot)") {
                                         confirmLeverWriteSlot = slot
                                     }
                                     .font(.system(size: 14 * fs, weight: .bold))
-                                    .frame(width: 42, height: 48)
+                                    .frame(width: 48, height: 48)
                                     .background(tokens.stableSurface)
                                     .foregroundStyle(tokens.accent)
                                     .clipShape(RoundedRectangle(cornerRadius: 10))
                                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(tokens.line, lineWidth: 1))
                                     .buttonStyle(.plain)
+                                }
                                 }
                             }
                         }
@@ -411,6 +420,7 @@ struct CurveLibraryView: View {
             }
             .frame(maxWidth: .infinity)
         }
+        }
         .onAppear {
             selectedCurveId = store.activeCurveId
             if let c = store.pendingEditorCurve { editingCurve = c; showEditor = true; store.pendingEditorCurve = nil }
@@ -446,7 +456,6 @@ struct CurveLibraryView: View {
                     }
                 }
             }
-            .frame(minWidth: 440, minHeight: 260)
         }
         .confirmationDialog(
             store.tr("确认写入咖啡机拨杆槽位 \(confirmLeverWriteSlot ?? 1)？", "Write to Machine Lever Slot?"),
@@ -620,6 +629,5 @@ struct CustomCurveEditorSheet: View {
                 }
             }
         }
-        .frame(minWidth: 600, minHeight: 620)
     }
 }

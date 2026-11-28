@@ -27,7 +27,10 @@ struct HistoryView: View {
         let tokens = store.tokens(colorScheme: colorScheme)
         let fs = store.fontScale
 
-        HStack(spacing: 0) {
+        GeometryReader { geometry in
+        let wide = geometry.size.width >= 900
+        let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        layout {
             // Left List Column
             VStack(spacing: 12) {
                 HStack(spacing: 8) {
@@ -169,7 +172,9 @@ struct HistoryView: View {
                     }
                 }
             }
-            .frame(width: 396)
+            .frame(width: wide ? 396 : nil)
+            .frame(maxWidth: wide ? nil : .infinity)
+            .frame(height: wide ? nil : min(340, geometry.size.height * 0.4))
             .background(tokens.paper)
             .overlay(alignment: .trailing) {
                 Rectangle().fill(tokens.line).frame(width: 1)
@@ -196,6 +201,7 @@ struct HistoryView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+        }
         }
         .onAppear {
             if compareCupAId == nil { compareCupAId = store.history.first?.id }

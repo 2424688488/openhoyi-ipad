@@ -179,7 +179,6 @@ struct SettingsAppearanceView: View {
                     }
                 }
             }
-            .frame(minWidth: 440, minHeight: 240)
         }
     }
 

@@ -206,6 +206,11 @@ struct HomeGraphicalDashboardView: View {
                     .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing)))
             }
         }
+        .onAppear {
+            if ProcessInfo.processInfo.environment["OPENHOYI_SCREENSHOT_MODE"] == "narrowstart" {
+                inspectingSlot = 1
+            }
+        }
         .confirmationDialog(
             confirmBoilerToggle == "brew"
                 ? store.tr((store.machineSettings.brewHeating == true ? "关闭" : "开启") + "冲泡锅炉加热？", "Toggle Brew Boiler Heating?")
@@ -282,7 +287,6 @@ struct HomeGraphicalDashboardView: View {
                     }
                 }
             }
-            .frame(minWidth: 460, minHeight: 340)
         }
     }
 
@@ -506,15 +510,17 @@ struct SlotStartInspectionSheet: View {
 
     var body: some View {
         let blockReason = store.startBlockReason(curve: curve, useWeightMode: useWeightStop)
+        let fs = store.fontScale
 
         NavigationStack {
+            ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("槽位 \(slot) · \(curve.name)")
-                            .font(.title3.bold())
-                        Text("\(curve.variableFlowLogic ? "变流配方" : "变压配方") · 温度 \(curve.temperatureC) °C · 水量上限 \(curve.flowMl) mL · 预浸 \(curve.preinfusionSeconds)s")
-                            .font(.subheadline)
+                        Text(store.tr("槽位 \(slot) · \(curve.name)", "Slot \(slot) · \(curve.name)"))
+                            .font(.system(size: 20 * fs, weight: .bold))
+                        Text(store.tr("\(curve.variableFlowLogic ? "变流配方" : "变压配方") · 温度 \(curve.temperatureC) °C · 水量上限 \(curve.flowMl) mL · 预浸 \(curve.preinfusionSeconds)s", "\(curve.variableFlowLogic ? "Flow" : "Pressure") · \(curve.temperatureC) °C · Max \(curve.flowMl) mL · Preinfusion \(curve.preinfusionSeconds)s"))
+                            .font(.system(size: 15 * fs))
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
@@ -522,13 +528,20 @@ struct SlotStartInspectionSheet: View {
 
                 if curve.weightTenthsGram > 0 {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("结束控制方式（绝不静默丢弃目标重量）")
-                            .font(.subheadline.bold())
-                        Picker("结束方式", selection: $useWeightStop) {
-                            Text("按目标液重 \(String(format: "%.1f", curve.targetWeightGrams)) g 自动停水").tag(true)
-                            Text("仅按咖啡机水量（\(curve.flowMl) mL）结束").tag(false)
+                        Text(store.tr("结束方式", "Stop Mode"))
+                            .font(.system(size: 16 * fs, weight: .bold))
+                        Picker(store.tr("结束方式", "Stop Mode"), selection: $useWeightStop) {
+                            Text(store.tr("液重 \(String(format: "%.1f", curve.targetWeightGrams)) g", "Weight \(String(format: "%.1f", curve.targetWeightGrams)) g")).tag(true)
+                            Text(store.tr("水量 \(curve.flowMl) mL", "Water \(curve.flowMl) mL")).tag(false)
                         }
-                        .pickerStyle(.segmented)
+                        .pickerStyle(.menu)
+                        .font(.system(size: 16 * fs))
+                        .frame(minHeight: 48)
+                        Text(useWeightStop
+                             ? store.tr("按目标液重自动停水，需要已连接的电子秤。", "Stops at the target weight; a connected scale is required.")
+                             : store.tr("本杯仅按咖啡机水量结束，不使用目标液重。", "This shot stops by machine water volume without a weight target."))
+                            .font(.system(size: 14 * fs))
+                            .foregroundStyle(.secondary)
                     }
                     .padding(12)
                     .background(Color.secondary.opacity(0.08))
@@ -536,14 +549,15 @@ struct SlotStartInspectionSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("分段参数核对").font(.subheadline.bold())
+                    Text(store.tr("分段参数", "Stage Parameters")).font(.system(size: 16 * fs, weight: .bold))
                     ForEach(0..<min(curve.segmentCount, 4), id: \.self) { i in
                         let isFlow = curve.variableFlowLogic && (i > 0 || curve.firstSegmentFlowMode)
                         HStack {
-                            Text("第 \(i + 1) 段").font(.subheadline.weight(.semibold))
+                            Text(store.tr("第 \(i + 1) 段", "Stage \(i + 1)")).font(.system(size: 15 * fs, weight: .semibold))
                             Spacer()
                             Text("\(String(format: "%.1f", Double(curve.targets[i]) / 10.0)) \(isFlow ? "mL/s" : "bar") · \(curve.segmentFlowMl[i]) mL")
                                 .monospacedDigit()
+                                .font(.system(size: 15 * fs))
                         }
                         .padding(10)
                         .background(Color.secondary.opacity(0.08))
@@ -554,7 +568,7 @@ struct SlotStartInspectionSheet: View {
                 if let reason = blockReason {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
-                        Text(reason).font(.subheadline)
+                        Text(reason).font(.system(size: 15 * fs))
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -562,10 +576,29 @@ struct SlotStartInspectionSheet: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
 
-                Spacer()
+            }
+            .padding(24)
+            }
+            .safeAreaInset(edge: .bottom) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 14) { workbenchButton; startButton(blockReason: blockReason) }
+                    VStack(spacing: 10) { startButton(blockReason: blockReason); workbenchButton }
+                }
+                .padding(16)
+                .background(.regularMaterial)
+            }
+            .navigationTitle(store.tr("核对参数并启动", "Review & Start"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(store.tr("关闭", "Close")) { dismiss() }
+                }
+            }
+        }
+    }
 
-                HStack(spacing: 14) {
-                    Button("前往萃取工作台") {
+    private var workbenchButton: some View {
+                    Button(store.tr("前往萃取工作台", "Open Workbench")) {
                         store.activeCurveId = curve.id
                         store.activeSlot = slot
                         store.selectedTab = .extract
@@ -573,30 +606,22 @@ struct SlotStartInspectionSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.large)
+                    .font(.system(size: 15 * store.fontScale))
+                    .frame(minHeight: 48)
+    }
 
+    private func startButton(blockReason: String?) -> some View {
                     Button {
                         if store.startExtraction(curve: curve, slot: slot, useWeightMode: useWeightStop) {
                             dismiss()
                         }
                     } label: {
                         Label(store.tr("确认开始萃取", "Confirm & Start"), systemImage: "play.fill")
-                            .font(.headline)
+                            .font(.system(size: 17 * store.fontScale, weight: .bold))
                             .frame(maxWidth: .infinity, minHeight: 48)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .disabled(blockReason != nil)
-                }
-            }
-            .padding(24)
-            .navigationTitle("核对参数并启动")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
-        }
-        .frame(minWidth: 560, minHeight: 480)
     }
 }

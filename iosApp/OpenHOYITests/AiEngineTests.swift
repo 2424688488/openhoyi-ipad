@@ -350,4 +350,54 @@ final class AiEngineTests: XCTestCase {
         XCTAssertEqual(hits, 1)
         XCTAssertTrue(waits.isEmpty)
     }
+
+    @MainActor
+    func testSelectedShotReviewUsesCurrentChatPreservesDraftAndOnlySharesSelectedSamples() async throws {
+        let store = OpenHoyiStore()
+        store.deepSeek.apiKey = cfg.apiKey
+        store.deepSeek.userConsented = true
+        store.deepSeek.includeRecentHistory = false
+        store.aiEngine = engine()
+        store.aiMessages = [AiChatMessage(role: .assistant, content: "已有对话")]
+        store.aiProtocol = .empty()
+        store.aiDraft = "还没发出的口感问题"
+        let staged = try AiAttachmentProcessor.prepareText(rawData: Data("not for this review".utf8), filename: "notes.txt", ext: "txt")
+        store.aiStagedAttachments = [staged]
+        let sample = ExtractionSample(elapsedSec: 1, pressureBar: 8, brewTempC: 92, machineFlowMlS: 2,
+                                      totalWaterMl: 2, scaleWeightG: 1, scaleFlowGS: 1)
+        let chosen = ExtractionRecord(id: "selected-shot", curveId: "factory-v3-001", curveName: "Selected", durationSec: 25,
+                                      peakPressureBar: 9, avgTempC: 92, totalWaterMl: 60, finalWeightG: 36, samples: [sample])
+        var newer = chosen
+        newer.id = "newer-shot"
+        store.history = [newer, chosen]
+        var calls = 0
+        MockDeepSeekProtocol.handler = { _, body in
+            calls += 1
+            if calls == 1 {
+                let messages = body["messages"] as? [[String: Any]] ?? []
+                XCTAssertTrue(messages.contains { ($0["content"] as? String)?.contains("selected-shot") == true })
+                return (200, self.toolCall("extraction_samples", "{\"shotId\":\"selected-shot\"}"))
+            }
+            let tools = (body["messages"] as? [[String: Any]] ?? []).filter { $0["role"] as? String == "tool" }
+            XCTAssertTrue(tools.contains { ($0["content"] as? String)?.contains("selected-shot") == true })
+            return (200, self.finalAnswer("本杯建议"))
+        }
+        store.requestShotReview(shotId: chosen.id)
+        store.sendPendingShotReviewIfReady() // A second appearance must not submit again.
+        await store.aiTask?.value
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(store.aiMessages.first?.content, "已有对话")
+        XCTAssertEqual(store.aiMessages.last?.content, "本杯建议")
+        XCTAssertEqual(store.aiMessages.dropLast().last?.completionShotId, chosen.id)
+        XCTAssertEqual(store.aiDraft, "还没发出的口感问题")
+        XCTAssertEqual(store.aiStagedAttachments, [staged])
+        XCTAssertNil(store.pendingAiShotReviewId)
+        let tools = store.makeAiToolData()
+        let selectedData = await tools.samples(chosen.id, 0, 100)
+        let otherData = await tools.samples(newer.id, 0, 100)
+        XCTAssertTrue(selectedData.contains("selected-shot"))
+        XCTAssertTrue(otherData.contains("disabled_by_user"))
+        let restored = try JSONDecoder().decode([AiChatMessage].self, from: JSONEncoder().encode(store.aiMessages))
+        XCTAssertEqual(restored.compactMap(\.completionShotId), [chosen.id])
+    }
 }

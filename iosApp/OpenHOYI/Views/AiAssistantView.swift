@@ -7,7 +7,10 @@ struct AiAssistantView: View {
     @EnvironmentObject var store: OpenHoyiStore
     @Environment(\.colorScheme) private var colorScheme
 
-    @State private var staged: [PreparedAiAttachment] = []
+    private var staged: [PreparedAiAttachment] {
+        get { store.aiStagedAttachments }
+        nonmutating set { store.aiStagedAttachments = newValue }
+    }
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var showKeySheet = false
     @State private var keyDraft = ""
@@ -53,6 +56,9 @@ struct AiAssistantView: View {
         }
         .sheet(isPresented: $showKeySheet) { keySheet }
         .sheet(isPresented: $showUsage) { usageSheet(tokens: tokens, fs: fs) }
+        .onAppear { store.sendPendingShotReviewIfReady() }
+        .onChange(of: store.deepSeek.userConsented) { _ in store.sendPendingShotReviewIfReady() }
+        .onChange(of: store.deepSeek.apiKey) { _ in store.sendPendingShotReviewIfReady() }
         .fileImporter(isPresented: $showFilePicker, allowedContentTypes: [.plainText, .json, .commaSeparatedText, .pdf, .image, UTType(filenameExtension: "md") ?? .plainText,
                                                                          UTType(filenameExtension: "docx") ?? .data, UTType(filenameExtension: "pptx") ?? .data]) { res in
             if case let .success(url) = res { addFile(url) }

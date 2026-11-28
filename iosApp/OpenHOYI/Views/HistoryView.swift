@@ -321,6 +321,17 @@ struct HistoryView: View {
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(tokens.line, lineWidth: 1))
 
+            if !rec.samples.isEmpty {
+                Button { store.requestShotReview(shotId: rec.id) } label: {
+                    Label(store.tr("在 HOYI.AI 评价本杯", "Review This Shot in HOYI.AI"), systemImage: "sparkles")
+                        .font(.system(size: 16 * fs, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                }
+                .buttonStyle(.bordered)
+                .tint(tokens.accent)
+                .disabled(store.isAiSending)
+            }
+
             if let review = rec.aiReview {
                 VStack(alignment: .leading, spacing: 8) {
                     Label("HOYI.AI 本杯复盘建议", systemImage: "sparkles")

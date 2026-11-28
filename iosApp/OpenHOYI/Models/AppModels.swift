@@ -654,6 +654,7 @@ struct AiChatMessage: Identifiable, Codable, Equatable {
     var curveCardIds: [String]? = nil
     var proposals: [HoyiCurve]? = nil
     var incomplete: Bool? = nil
+    var completionShotId: String? = nil
 }
 
 struct FullAppBackupDocument: Codable {

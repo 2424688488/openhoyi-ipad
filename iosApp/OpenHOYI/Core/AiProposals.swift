@@ -341,8 +341,9 @@ extension OpenHoyiStore {
         }
     }
 
-    func makeAiToolData() -> AiToolData {
+    func makeAiToolData(completionShotId: String? = nil) -> AiToolData {
         let off = "{\"status\":\"disabled_by_user\"}"
+        let selectedShots = Set(aiMessages.compactMap(\.completionShotId) + [completionShotId].compactMap { $0 })
         return AiToolData(
             currentStatus: { await MainActor.run { self.deepSeek.includeMachineState ? self.aiStatusJSON() : off } },
             curves: { q, o, l in await MainActor.run {
@@ -350,7 +351,7 @@ extension OpenHoyiStore {
             history: { c, o, l in await MainActor.run {
                 self.deepSeek.includeRecentHistory ? self.aiHistoryJSON(curveId: c, offset: o, limit: l) : off } },
             samples: { id, o, l in await MainActor.run {
-                self.deepSeek.includeRecentHistory ? self.aiSamplesJSON(shotId: id, offset: o, limit: l) : off } },
+                (self.deepSeek.includeRecentHistory || selectedShots.contains(id)) ? self.aiSamplesJSON(shotId: id, offset: o, limit: l) : off } },
             curveDocument: { id in await MainActor.run {
                 self.deepSeek.includeActiveCurve ? self.aiCurveDocumentJSON(id: id) : off } },
             propose: { args, ids in await MainActor.run { self.aiPropose(arguments: args, trustedImageIds: ids) } }

@@ -126,6 +126,7 @@ final class OpenHoyiStore: ObservableObject {
     @Published var activeCurveId: String = "factory-v3-001"
     @Published var activeSlot: Int = 1
     @Published var history: [ExtractionRecord] = []
+    @Published var lastCompletedShotId: String? = nil
     @Published var legacyHistory: [LegacyShotRecord] = []
     @Published var legacyCurves: LegacyCurveBundle? = nil
 
@@ -144,6 +145,8 @@ final class OpenHoyiStore: ObservableObject {
     @Published var aiStreamingText: String = ""
     @Published var aiUsage = AiUsageSnapshot()
     @Published var aiDraft: String = ""
+    @Published var aiStagedAttachments: [PreparedAiAttachment] = []
+    @Published var pendingAiShotReviewId: String? = nil
     @Published var aiRestore: AiRestorePayload? = nil
     @Published var aiNotice: String? = nil
     @Published var aiCompactNotice: String? = nil
@@ -585,7 +588,7 @@ final class OpenHoyiStore: ObservableObject {
         let slot = (1...5).contains(activeSlot) ? activeSlot : 7
         bridge.stopManagedExtraction(fallbackSlot: Int32(slot)) { [weak self] res in
             Task { @MainActor in
-                self?.showBanner(res.success ? "已向咖啡机发送立即停止指令" : "停止反馈：\(res.message)")
+                self?.showBanner(res.message)
             }
         }
     }
@@ -1271,6 +1274,7 @@ final class OpenHoyiStore: ObservableObject {
         let new = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let old = deepSeek.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard new != old, !isAiSending else { return }
+        pendingAiShotReviewId = nil
         if !old.isEmpty, !new.isEmpty, !(aiMessages.isEmpty && aiProtocol.messages.isEmpty) {
             let isolated = Self.aiSupportDirectory().appendingPathComponent("ai-session-v1.epoch-\(Int(Date().timeIntervalSince1970)).bin")
             try? FileManager.default.moveItem(at: Self.aiSessionURL, to: isolated)
@@ -1294,6 +1298,8 @@ final class OpenHoyiStore: ObservableObject {
         aiHasPendingProposal = false
         aiContextGeneration += 1
         aiDraft = ""
+        aiStagedAttachments = []
+        pendingAiShotReviewId = nil
         aiNotice = nil
         aiCompactNotice = nil
         saveAiSession()
@@ -1324,26 +1330,60 @@ final class OpenHoyiStore: ObservableObject {
         return AiDocumentOcr.makeTextAttachment(from: doc.ref, result: result)
     }
 
-    func sendAi(text: String, attachments: [PreparedAiAttachment]) {
-        guard aiTask == nil, !isAiSending else { return }
+    func requestShotReview(shotId: String) {
+        guard history.contains(where: { $0.id == shotId && !$0.samples.isEmpty }) else {
+            showBanner(tr("这杯没有可读取的已保存采样", "No saved samples for this shot"))
+            return
+        }
+        guard !isAiSending else {
+            showBanner(tr("请等当前 AI 回复完成后再评价本杯", "Wait for the current AI reply first"))
+            return
+        }
+        selectedTab = .ai
+        guard !deepSeek.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showBanner(tr("请先填写 DeepSeek API Key，再点击评价本杯", "Set your DeepSeek API key, then request a shot review"))
+            return
+        }
+        pendingAiShotReviewId = shotId
+        sendPendingShotReviewIfReady()
+    }
+
+    func sendPendingShotReviewIfReady() {
+        guard let id = pendingAiShotReviewId, aiAvailabilityHint == nil,
+              !isAiSending, aiTask == nil else { return }
+        guard let shot = history.first(where: { $0.id == id }), !shot.samples.isEmpty else {
+            pendingAiShotReviewId = nil
+            showBanner(tr("这杯的已保存采样已不可用", "Saved shot samples are unavailable"))
+            return
+        }
+        let prompt = tr("请评价这杯萃取，并给出下一杯可以尝试的调整。请先读取 extraction_samples 中 shotId 为 \(id) 的已保存采样，不要用最近一杯代替。液重 \(String(format: "%.1f", shot.finalWeightG)) g，时长 \(shot.durationSec) 秒。这是历史记录，不代表机器当前状态。", "Please review this shot and suggest adjustments for the next cup. First read saved extraction_samples for shotId \(id); do not substitute the latest shot. Beverage weight: \(String(format: "%.1f", shot.finalWeightG)) g; duration: \(shot.durationSec)s. These are historical observations, not current machine status.")
+        if sendAi(text: prompt, attachments: [], completionShotId: id) {
+            pendingAiShotReviewId = nil
+        }
+    }
+
+    @discardableResult
+    func sendAi(text: String, attachments: [PreparedAiAttachment], completionShotId: String? = nil) -> Bool {
+        guard aiTask == nil, !isAiSending else { return false }
         let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if let hint = aiAvailabilityHint {
             aiRestore = AiRestorePayload(text: text, attachments: attachments)
             showBanner(hint)
-            return
+            return false
         }
         guard !prompt.isEmpty else {
             aiRestore = AiRestorePayload(text: text, attachments: attachments)
             showBanner(tr("请输入要问的内容", "Enter a message"))
-            return
+            return false
         }
         isAiSending = true
         aiNotice = nil
         aiCompactNotice = nil
         aiStreamingText = ""
         aiTask = Task { [weak self] in
-            await self?.performAi(prompt: prompt, attachments: attachments)
+            await self?.performAi(prompt: prompt, attachments: attachments, completionShotId: completionShotId)
         }
+        return true
     }
 
     private func handleAiStatus(_ s: String) {
@@ -1360,7 +1400,7 @@ final class OpenHoyiStore: ObservableObject {
         }
     }
 
-    private func performAi(prompt: String, attachments: [PreparedAiAttachment]) async {
+    private func performAi(prompt: String, attachments: [PreparedAiAttachment], completionShotId: String?) async {
         defer {
             isAiSending = false
             aiStatus = nil
@@ -1382,9 +1422,10 @@ final class OpenHoyiStore: ObservableObject {
                 do { try AiAttachmentVault.shared.save(a) } catch { throw AiProblem.attachment }
             }
             let snapshot = aiMessages
+            let checkpointDraft = completionShotId == nil ? prompt : aiDraft
             let cfg = AiReplyConfig(apiKey: deepSeek.apiKey, model: deepSeek.model, effort: deepSeek.effort)
             let result = try await aiEngine.reply(
-                history: aiProtocol, input: prompt, attachments: attachments.map(\.ref), config: cfg, data: makeAiToolData(),
+                history: aiProtocol, input: prompt, attachments: attachments.map(\.ref), config: cfg, data: makeAiToolData(completionShotId: completionShotId),
                 onStatus: { [weak self] s in Task { @MainActor in self?.handleAiStatus(s) } },
                 onContent: { [weak self] t in Task { @MainActor in self?.aiStreamingText = t } },
                 onRetry: { [weak self] n, wait in
@@ -1394,10 +1435,10 @@ final class OpenHoyiStore: ObservableObject {
                 },
                 checkpoint: { next in
                     box.value = next
-                    return Self.writeAiSession(messages: snapshot, proto: next, draft: prompt)
+                    return Self.writeAiSession(messages: snapshot, proto: next, draft: checkpointDraft)
                 })
             let badge = attachments.isEmpty ? nil : attachments.map(\.summaryLabel).joined(separator: " · ")
-            aiMessages.append(AiChatMessage(role: .user, content: prompt, attachmentSummary: badge, attachments: attachments.isEmpty ? nil : attachments.map(\.ref)))
+            aiMessages.append(AiChatMessage(role: .user, content: prompt, attachmentSummary: badge, attachments: attachments.isEmpty ? nil : attachments.map(\.ref), completionShotId: completionShotId))
             aiMessages.append(AiChatMessage(role: .assistant, content: result.text,
                                             curveCardIds: result.curveCardIds.isEmpty ? nil : result.curveCardIds,
                                             proposals: result.proposals.isEmpty ? nil : result.proposals,
@@ -1405,13 +1446,13 @@ final class OpenHoyiStore: ObservableObject {
             aiProtocol = result.history
             aiLastFailedAttempt = nil
             appendDiagnostic("ai.reply.succeeded attempt=\(attemptId) durationMs=\(Int(Date().timeIntervalSince(started) * 1000)) incomplete=\(result.incomplete)")
-            if aiDraft.trimmingCharacters(in: .whitespacesAndNewlines) == prompt { aiDraft = "" }
+            if completionShotId == nil && aiDraft.trimmingCharacters(in: .whitespacesAndNewlines) == prompt { aiDraft = "" }
             if !saveAiSession() { showBanner(aiNotice ?? "") }
         } catch {
             if let committed = box.value { aiProtocol = committed }
             AiAttachmentVault.shared.remove(ids: attachments.map(\.id))
             aiHasPendingProposal = hadPending
-            aiRestore = restore
+            if completionShotId == nil { aiRestore = restore }
             let problem = (error as? AiProblem) ?? (error is CancellationError ? AiProblem.cancelled : AiProblem.network)
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             if problem == .cancelled {
@@ -1731,6 +1772,7 @@ final class OpenHoyiStore: ObservableObject {
         if linkedDose != nil { pendingBeanDose = nil }
         liveSamples.removeAll()
         history.insert(record, at: 0)
+        lastCompletedShotId = record.id
         if history.count > 500 { history = Array(history.prefix(500)) }
         persistState()
 

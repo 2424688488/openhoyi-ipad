@@ -17,6 +17,24 @@ struct BrewWorkbenchView: View {
                 let isWide = geo.size.width >= 820
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
+                        if !store.isExtracting, let id = store.lastCompletedShotId,
+                           let shot = store.history.first(where: { $0.id == id }), !shot.outcomeUnknown {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(store.tr("本杯已保存 · \(shot.durationSec)s · \(String(format: "%.1f", shot.finalWeightG)) g", "Shot Saved · \(shot.durationSec)s · \(String(format: "%.1f", shot.finalWeightG)) g"))
+                                    .font(.system(size: 16 * fs, weight: .bold))
+                                Button { store.requestShotReview(shotId: shot.id) } label: {
+                                    Label(store.tr("AI 评价本杯", "Review This Shot"), systemImage: "sparkles")
+                                        .font(.system(size: 16 * fs, weight: .semibold))
+                                        .frame(minHeight: 48)
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(store.isAiSending)
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(tokens.activeFill)
+                            .clipShape(RoundedRectangle(cornerRadius: 14))
+                        }
                         // Keep the familiar header/timer row on wide windows, wrap at narrow widths.
                         if isWide {
                             HStack(spacing: 16) {

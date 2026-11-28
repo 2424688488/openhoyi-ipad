@@ -340,7 +340,7 @@ struct BeanInventoryView: View {
 
     private func batchSummaryCard(item: BeanBatchBalance, tokens: OhThemeTokens, fs: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 24) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 180 * fs), alignment: .leading)], alignment: .leading, spacing: 16) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(store.tr("当前剩余克数", "Remaining"))
                         .font(.system(size: 13 * fs))
@@ -348,9 +348,9 @@ struct BeanInventoryView: View {
                     Text("\(String(format: "%.1f", item.balanceGrams)) g")
                         .font(.system(size: 32 * fs, weight: .bold, design: .rounded))
                         .monospacedDigit()
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(tokens.accent)
                 }
-                Divider().frame(height: 44)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(store.tr("初始入库", "Initial"))
                         .font(.system(size: 13 * fs))
@@ -360,7 +360,6 @@ struct BeanInventoryView: View {
                         .monospacedDigit()
                         .foregroundStyle(tokens.ink)
                 }
-                Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
                     if let d = item.batch.roastedOn {
                         let days = max(0, Calendar.current.dateComponents([.day], from: d, to: Date()).day ?? 0)
@@ -543,6 +542,7 @@ struct BeanInventoryView: View {
 }
 
 private struct AddBeanBatchSheet: View {
+    @EnvironmentObject var store: OpenHoyiStore
     @Environment(\.dismiss) var dismiss
     let presetBean: CoffeeBean?
     let onSave: (String, String, Double, Date?, Date?, Date?, String) -> Void
@@ -587,6 +587,7 @@ private struct AddBeanBatchSheet: View {
                 }
             }
             .navigationTitle(presetBean == nil ? "新增咖啡豆入库" : "同豆新批次入库")
+            .font(.system(size: 16 * store.fontScale))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

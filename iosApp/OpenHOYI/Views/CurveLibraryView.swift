@@ -599,6 +599,7 @@ struct CustomCurveEditorSheet: View {
                 }
             }
             .navigationTitle("编辑自定义配方")
+            .font(.system(size: 16 * store.fontScale))
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

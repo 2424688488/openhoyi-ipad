@@ -70,7 +70,7 @@ struct HomeGraphicalDashboardView: View {
                             Spacer()
                             if store.hasUnresolvedMachineWrite {
                                 Button(store.tr("去核对解除", "Verify")) {
-                                    store.selectedTab = .settings
+                                    store.openControlRecovery()
                                 }
                                 .font(.system(size: 13 * fs, weight: .bold))
                                 .foregroundStyle(tokens.accent)

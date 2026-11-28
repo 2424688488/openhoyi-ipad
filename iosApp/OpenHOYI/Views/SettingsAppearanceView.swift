@@ -147,6 +147,8 @@ struct SettingsAppearanceView: View {
                 }
             }
         }
+        .onAppear { consumeRequestedSection() }
+        .onChange(of: store.requestedSettingsSection) { _ in consumeRequestedSection() }
         .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.json]) { res in
             if case let .success(url) = res {
                 store.importLegacyOrBackupFile(url: url)
@@ -179,6 +181,14 @@ struct SettingsAppearanceView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func consumeRequestedSection() {
+        if let requested = store.requestedSettingsSection,
+           settingsSections.contains(where: { $0.0 == requested }) {
+            section = requested
+            store.requestedSettingsSection = nil
         }
     }
 
@@ -454,11 +464,21 @@ struct SettingsAppearanceView: View {
 
     private func backupAndRecoveryPanel(tokens: OhThemeTokens, fs: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            if !store.pendingMachineWrites.isEmpty {
+            if store.hasUnresolvedMachineWrite {
                 VStack(alignment: .leading, spacing: 10) {
                     Label(store.tr("待人工核对的机器指令（不会自动重发）", "Unconfirmed Machine Writes"), systemImage: "exclamationmark.shield.fill")
                         .font(.system(size: 17 * fs, weight: .bold))
                         .foregroundStyle(.orange)
+                    if store.controlRecoveryReadFailed {
+                        Text(store.tr("操作记录未能正常读取或保存，原记录保留；新控制已暂停。", "Operation records could not be read or saved. Existing records are kept; new controls are blocked."))
+                            .font(.system(size: 14 * fs))
+                    }
+                    if let shot = store.pendingShotIntent {
+                        Text(store.tr("上次萃取的停水状态待核对 · \(shot.createdAt.formatted(date: .abbreviated, time: .shortened))", "Verify the previous shot stopped · \(shot.createdAt.formatted(date: .abbreviated, time: .shortened))"))
+                            .font(.system(size: 14 * fs, weight: .semibold))
+                        Text(store.tr("请连接原咖啡机，在机器旁确认已停水；不会自动恢复或重发萃取。", "Connect the original machine and physically verify water has stopped. Extraction is never resumed or resent automatically."))
+                            .font(.system(size: 14 * fs))
+                    }
                     ForEach(store.pendingMachineWrites) { item in
                         Text("• \(item.summary) — \(item.createdAt.formatted(date: .abbreviated, time: .standard))")
                             .font(.system(size: 14 * fs))

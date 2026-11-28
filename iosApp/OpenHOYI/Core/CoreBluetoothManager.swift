@@ -112,6 +112,11 @@ final class CoreBluetoothGattDriver: NSObject, IosGattTransport, CBPeripheralDel
             return false
         }
         let writeType: CBCharacteristicWriteType = withResponse ? .withResponse : .withoutResponse
+        // A full CoreBluetooth send buffer is a rejected dispatch, not a successful write.
+        // Let the shared session retain its normal failure/unknown handling; never queue a
+        // machine command here for an unbounded later retry.
+        guard withResponse || p.canSendWriteWithoutResponse else { return false }
+        guard data.count <= p.maximumWriteValueLength(for: writeType) else { return false }
         if withResponse {
             pending = PendingOp(
                 generation: generation,

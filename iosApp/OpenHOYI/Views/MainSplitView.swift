@@ -194,7 +194,7 @@ struct MainSplitView: View {
                 .onChange(of: g.size.width) { stageWidth = $0 }
         })
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if store.isExtracting || store.extractionState == "OUTCOME_UNKNOWN" {
+            if store.isExtracting || store.extractionState == "OUTCOME_UNKNOWN" || store.pendingShotIntent != nil {
                 BrewStopFooter()
             }
         }

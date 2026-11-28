@@ -27,11 +27,13 @@ struct BrewStopFooter: View {
 
     private func statusText(tokens: OhThemeTokens) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(store.extractionState == "OUTCOME_UNKNOWN"
+            Text(store.extractionState == "OUTCOME_UNKNOWN" || (!store.isExtracting && store.pendingShotIntent != nil)
                  ? store.tr("停水状态未确认", "Stop Not Confirmed")
                  : store.tr("萃取进行中", "Extraction Running"))
                 .font(.system(size: 15 * store.fontScale, weight: .bold))
-            Text(store.tr("切换页面后仍可随时停止", "Stop remains available on every page"))
+            Text(store.recoveryStopRequiresLever
+                 ? store.tr("请在咖啡机上使用拨杆停止，再核对状态", "Use the machine lever to stop, then verify the state")
+                 : store.tr("切换页面后仍可随时停止", "Stop remains available on every page"))
                 .font(.system(size: 12 * store.fontScale))
                 .foregroundStyle(tokens.muted)
         }
@@ -40,8 +42,10 @@ struct BrewStopFooter: View {
     }
 
     private func stopButton(tokens: OhThemeTokens, expands: Bool = false) -> some View {
-        Button { store.stopExtraction() } label: {
-            Label(store.tr("立即停止萃取", "STOP EXTRACTION"), systemImage: "stop.fill")
+        Button {
+            if store.recoveryStopRequiresLever { store.openControlRecovery() } else { store.stopExtraction() }
+        } label: {
+            Label(store.recoveryStopRequiresLever ? store.tr("核对停水状态", "VERIFY STOP") : store.tr("立即停止萃取", "STOP EXTRACTION"), systemImage: store.recoveryStopRequiresLever ? "checkmark.shield" : "stop.fill")
                 .font(.system(size: 18 * store.fontScale, weight: .bold))
                 .fixedSize(horizontal: true, vertical: false)
                 .padding(.horizontal, 24)

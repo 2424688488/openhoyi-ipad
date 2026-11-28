@@ -243,6 +243,7 @@ class IosDeviceBridge(
     private lateinit var scaleSession: DeviceSession
     private lateinit var scaleSessionControl: ScaleSessionControl
     private lateinit var extraction: ExtractionController
+    val extractionStateName: String get() = extraction.state.name
     var coffeeConnectionAddress: String? = null
         private set
     var scaleConnectionAddress: String? = null

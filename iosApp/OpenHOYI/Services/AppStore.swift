@@ -113,11 +113,17 @@ final class OpenHoyiStore: ObservableObject {
     @Published var preheatTargetC: Int = 0
     @Published var scaleAutoTimerText: String = "随萃取自动计时"
     @Published var pendingMachineWrites: [PendingMachineWrite] = []
+    @Published var pendingShotIntent: RecoveredShotIntent? = nil
+    @Published var controlRecoveryReadFailed = false
+    private var activeShotIntentId: String?
+    private let controlJournal: ControlRecoveryJournal
+    private var unreadableJournalNeedsPreservation = false
 
     // MARK: - Machine Settings & Sleep Schedule
     @Published var machineSettings = MachineSettingsSnapshot()
     @Published var weeklySleepDays: [SleepDayEditorItem] = SleepDayEditorItem.defaultWeek()
     @Published var hasFullWeeklySleepReadback: Bool = false
+    @Published var requestedSettingsSection: String? = nil
 
     // MARK: - Curves, Quick Slots & History
     @Published var factoryCurves: [HoyiCurve] = []
@@ -182,7 +188,20 @@ final class OpenHoyiStore: ObservableObject {
         ["STARTING", "RUNNING", "STOP_REQUESTED"].contains(extractionState) || passiveManualActive
     }
     var hasUnresolvedMachineWrite: Bool {
-        pendingMachineWrites.contains { $0.state == .unknown }
+        controlRecoveryReadFailed || !pendingMachineWrites.isEmpty || pendingShotIntent != nil
+    }
+
+    var recoveryStopRequiresLever: Bool {
+        passiveManualActive || (pendingShotIntent != nil && pendingShotIntent?.slot == nil)
+    }
+
+    private func recoveryConnectionBlockReason(_ id: String) -> String? {
+        let owners = ([pendingShotIntent?.deviceId].compactMap { $0 } + pendingMachineWrites.map(\.deviceId))
+            .compactMap { UUID(uuidString: $0)?.uuidString }
+        if owners.contains(where: { $0.caseInsensitiveCompare(id) != .orderedSame }) {
+            return tr("上次操作尚未核对，请先重新连接原咖啡机", "Reconnect the original machine to verify the pending operation")
+        }
+        return nil
     }
 
     func tr(_ zh: String, _ en: String) -> String { isEn ? en : zh }
@@ -238,10 +257,13 @@ final class OpenHoyiStore: ObservableObject {
         }
     }
 
-    init() {
+    init(controlRecoveryJournal: ControlRecoveryJournal? = nil) {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        controlJournal = controlRecoveryJournal ?? ControlRecoveryJournal(url: base.appendingPathComponent("OpenHOYI/control-recovery-v1.json"))
         factoryCurves = FactoryCurveLoader.loadBundledCurves()
         let verifiedFrames = FactoryCurveLoader.loadVerifiedStartFrames()
         loadPersistedState()
+        loadControlRecovery()
         configureAiRuntime()
         reloadBeanInventory()
 
@@ -311,6 +333,10 @@ final class OpenHoyiStore: ObservableObject {
         case "narrowbeans": selectedTab = .beans
         case "narrowhistory": selectedTab = .history
         case "narrowstart": appearance.fontScale = .large; selectedTab = .home
+        case "recovery":
+            pendingShotIntent = RecoveredShotIntent(deviceId: "12345678-90AB-CDEF-1234-567890ABCDEF", slot: 2)
+            requestedSettingsSection = "backup"
+            selectedTab = .settings
         case "en": appearance.language = .en; selectedTab = .home
         case "large": appearance.fontScale = .large; selectedTab = .extract
             if let c = activeCurve { startDemoExtraction(curve: c, prefillMidShot: true) }
@@ -389,6 +415,7 @@ final class OpenHoyiStore: ObservableObject {
         if !manualCoffeeDisconnect,
            ["DISCONNECTED", "FAILED"].contains(coffeeState),
            let cid = rememberedCoffeeId,
+           recoveryConnectionBlockReason(cid) == nil,
            bridge.coffeeConnectionBlockReason(address: cid) == nil,
            let attempt = CoffeeConnectionAttempt.prepare(id: cid, name: rememberedCoffeeName,
                                                        draft: nil, credential: savedCoffeeCredential),
@@ -400,6 +427,7 @@ final class OpenHoyiStore: ObservableObject {
         if !manualScaleDisconnect,
            ["DISCONNECTED", "FAILED"].contains(scaleState),
            let sid = rememberedScaleId,
+           pendingShotIntent == nil,
            let proto = rememberedScaleProto,
            bridge.scaleConnectionBlockReason() == nil,
            bleCentral.resolvePeripheral(sid) != nil {
@@ -425,6 +453,10 @@ final class OpenHoyiStore: ObservableObject {
     func stopScan() { bleCentral.stopScan() }
 
     func connectCoffee(device: DiscoveredBleDevice) {
+        if let reason = recoveryConnectionBlockReason(device.id) {
+            showBanner(reason)
+            return
+        }
         if let reason = bridge.coffeeConnectionBlockReason(address: device.id) {
             showBanner(reason)
             return
@@ -465,6 +497,10 @@ final class OpenHoyiStore: ObservableObject {
     }
 
     func connectScale(device: DiscoveredBleDevice) {
+        guard pendingShotIntent == nil else {
+            showBanner(tr("请先核对上次萃取是否结束，再更换电子秤", "Verify the previous shot before changing scales"))
+            return
+        }
         if let reason = bridge.scaleConnectionBlockReason() {
             showBanner(reason)
             return
@@ -508,7 +544,7 @@ final class OpenHoyiStore: ObservableObject {
             return tr("当前已有正在进行或待停止的萃取", "Extraction already active")
         }
         if hasUnresolvedMachineWrite {
-            return tr("上一条机器设置写入结果未确认，请先在设置页核对机器状态", "Unresolved machine write — verify in Settings first")
+            return tr("上一次机器操作未确认，请先在设置的「备份恢复与核对」中核对状态", "Verify the previous machine operation in Backup & Recovery first")
         }
         if let pendingBean = pendingBeanDose, !pendingBean.confirmed {
             return tr("已选择「本次用豆」但尚未确认扣减，请先在豆子页确认或取消", "Confirm or cancel pending bean dose first")
@@ -563,6 +599,14 @@ final class OpenHoyiStore: ObservableObject {
         let compHg = useWeightMode ? (curve.weightCompensationTenthsGram * 10) : 0
         let params = curve.toStartParameters(slot: slot, scaleConnected: useWeightMode && targetHg > 0)
 
+        guard let address = bridge.coffeeConnectionAddress, UUID(uuidString: address) != nil else {
+            showBanner(tr("无法确认当前咖啡机身份，请重新连接", "Reconnect to confirm machine identity"))
+            return false
+        }
+        let intent = RecoveredShotIntent(deviceId: address, slot: slot)
+        guard commitControlRecovery(shot: intent, writes: pendingMachineWrites) else { return false }
+        activeShotIntentId = intent.id
+
         liveSamples.removeAll()
         activeShotStart = Date()
         let res = bridge.startManagedExtraction(
@@ -575,6 +619,9 @@ final class OpenHoyiStore: ObservableObject {
             showBanner(res.message)
             return true
         } else {
+            if bridge.extractionStateName == "IDLE" || bridge.extractionStateName == "ENDED_OBSERVED" {
+                clearOwnedShotIntent()
+            }
             showBanner(res.message)
             return false
         }
@@ -585,7 +632,16 @@ final class OpenHoyiStore: ObservableObject {
             finishDemoExtraction(manual: true)
             return
         }
-        let slot = (1...5).contains(activeSlot) ? activeSlot : 7
+        if recoveryStopRequiresLever {
+            showBanner(tr("机身拨杆启动的萃取，请在咖啡机上使用拨杆停止", "Stop a manual lever shot using the machine lever"))
+            return
+        }
+        if let intent = pendingShotIntent,
+           bridge.coffeeConnectionAddress?.caseInsensitiveCompare(intent.deviceId) != .orderedSame {
+            showBanner(tr("请先重新连接原咖啡机；同时在机器旁确认是否已停水", "Reconnect the original machine and check that water has stopped"))
+            return
+        }
+        let slot = pendingShotIntent?.slot ?? ((1...5).contains(activeSlot) ? activeSlot : 7)
         bridge.stopManagedExtraction(fallbackSlot: Int32(slot)) { [weak self] res in
             Task { @MainActor in
                 self?.showBanner(res.message)
@@ -601,6 +657,7 @@ final class OpenHoyiStore: ObservableObject {
             showBanner("演示模式：已预热至 \(curve.temperatureC)°C")
             return
         }
+        guard guardWriteReady() else { return }
         bridge.startStudioPreheat(profileId: curve.id, targetC: Int32(curve.temperatureC)) { [weak self] res in
             Task { @MainActor in
                 self?.showBanner(res.success ? "已启动工作室温度预热（目标 \(curve.temperatureC)°C）" : "预热未执行：\(res.message)")
@@ -645,23 +702,36 @@ final class OpenHoyiStore: ObservableObject {
     }
 
     private func trackMachineWrite(kind: String, summary: String, invoke: (@escaping (IosCommandResult) -> Void) -> Void) {
-        let rec = PendingMachineWrite(kind: kind, summary: summary, deviceId: rememberedCoffeeId ?? "coffee", state: .writing)
-        pendingMachineWrites.append(rec)
+        guard let address = bridge.coffeeConnectionAddress, UUID(uuidString: address) != nil else {
+            showBanner(tr("无法确认当前咖啡机身份，请重新连接", "Reconnect to confirm machine identity"))
+            return
+        }
+        let rec = PendingMachineWrite(kind: kind, summary: summary, deviceId: address, state: .writing)
+        guard commitControlRecovery(shot: pendingShotIntent, writes: pendingMachineWrites + [rec]) else { return }
         persistState()
         invoke { [weak self] res in
             Task { @MainActor in
                 guard let self else { return }
                 if res.success {
-                    self.pendingMachineWrites.removeAll { $0.id == rec.id }
+                    let remaining = self.pendingMachineWrites.filter { $0.id != rec.id }
+                    if !self.commitControlRecovery(shot: self.pendingShotIntent, writes: remaining),
+                       let idx = self.pendingMachineWrites.firstIndex(where: { $0.id == rec.id }) {
+                        self.pendingMachineWrites[idx].state = .unknown
+                    }
                     self.persistState()
                 } else if res.message.contains("未知") || res.message.lowercased().contains("unknown") {
                     if let idx = self.pendingMachineWrites.firstIndex(where: { $0.id == rec.id }) {
                         self.pendingMachineWrites[idx].state = .unknown
                     }
+                    _ = self.commitControlRecovery(shot: self.pendingShotIntent, writes: self.pendingMachineWrites)
                     self.persistState()
                     self.showBanner("指令结果未确认，请核对机器实际状态（不会自动重发）")
                 } else {
-                    self.pendingMachineWrites.removeAll { $0.id == rec.id }
+                    let remaining = self.pendingMachineWrites.filter { $0.id != rec.id }
+                    if !self.commitControlRecovery(shot: self.pendingShotIntent, writes: remaining),
+                       let idx = self.pendingMachineWrites.firstIndex(where: { $0.id == rec.id }) {
+                        self.pendingMachineWrites[idx].state = .unknown
+                    }
                     self.persistState()
                     self.showBanner("未生效：\(res.message)")
                 }
@@ -670,9 +740,22 @@ final class OpenHoyiStore: ObservableObject {
     }
 
     func acknowledgeUnknownWritesAfterHumanCheck() {
-        pendingMachineWrites.removeAll()
+        guard !isExtracting, isCoffeeReady, isIdleFresh, !valveOpen,
+              pendingMachineWrites.allSatisfy({ $0.state == .unknown }),
+              let address = bridge.coffeeConnectionAddress,
+              recoveryConnectionBlockReason(address) == nil else {
+            showBanner(tr("请先连接原咖啡机，等停水后的新鲜待机状态再核对", "Connect the original machine and wait for fresh idle state before verifying"))
+            return
+        }
+        guard commitControlRecovery(shot: nil, writes: []) else { return }
+        activeShotIntentId = nil
         persistState()
         showBanner(tr("已人工确认机器状态并解除未确认操作锁定", "Cleared unknown write lock"))
+    }
+
+    func openControlRecovery() {
+        requestedSettingsSection = "backup"
+        selectedTab = .settings
     }
 
     func setBrewTemperature(_ celsius: Int) {
@@ -1492,6 +1575,13 @@ final class OpenHoyiStore: ObservableObject {
     // MARK: - Demo Simulation Mode (Clearly Labeled Non-BLE Preview)
 
     func toggleDemoMode(_ enabled: Bool) {
+        guard enabled != demoModeEnabled else { return }
+        if enabled && (isExtracting || hasUnresolvedMachineWrite ||
+                       !["DISCONNECTED", "FAILED"].contains(coffeeState) ||
+                       !["DISCONNECTED", "FAILED"].contains(scaleState)) {
+            showBanner(tr("请先结束并核对萃取、断开真实设备，再进入演示模式", "Finish and verify the shot, then disconnect real devices before entering demo mode"))
+            return
+        }
         demoModeEnabled = enabled
         demoTimer?.invalidate()
         demoTimer = nil
@@ -1679,6 +1769,9 @@ final class OpenHoyiStore: ObservableObject {
         if stateName == "ENDED_OBSERVED" && prev != "ENDED_OBSERVED" {
             scaleAutoTimerText = "萃取结束，计时已停"
             finalizeShotIfNeeded(manualPassive: false)
+            clearOwnedShotIntent()
+        } else if stateName == "IDLE" && prev == "STARTING" {
+            clearOwnedShotIntent()
         } else if stateName == "OUTCOME_UNKNOWN" && prev != "OUTCOME_UNKNOWN" {
             finalizeShotIfNeeded(manualPassive: false)
             showBanner("萃取结束状态未知，请立即在机器旁核对是否已停水")
@@ -1689,6 +1782,13 @@ final class OpenHoyiStore: ObservableObject {
         switch eventName {
         case "STARTED":
             passiveManualActive = true
+            if !demoModeEnabled, !controlRecoveryReadFailed, pendingShotIntent == nil,
+               let address = bridge.coffeeConnectionAddress, UUID(uuidString: address) != nil {
+                let intent = RecoveredShotIntent(deviceId: address, slot: nil)
+                if commitControlRecovery(shot: intent, writes: pendingMachineWrites) {
+                    activeShotIntentId = intent.id
+                }
+            }
             liveSamples.removeAll()
             activeShotStart = Date()
             selectedTab = .extract
@@ -1698,6 +1798,7 @@ final class OpenHoyiStore: ObservableObject {
             if wasActive && liveSamples.count >= 12 {
                 finalizeShotIfNeeded(manualPassive: true)
             }
+            clearOwnedShotIntent()
         case "INTERRUPTED":
             passiveManualActive = false
         default:
@@ -1890,6 +1991,50 @@ final class OpenHoyiStore: ObservableObject {
     }
 
     private var stateFileURL: URL { appSupportDirectory().appendingPathComponent("state-v2.json") }
+    private var unreadableStateNeedsPreservation = false
+
+    private func loadControlRecovery() {
+        do {
+            if let saved = try controlJournal.loadIfPresent() {
+                pendingShotIntent = saved.shot
+                pendingMachineWrites = saved.writes.map { item in
+                    var copy = item; copy.state = .unknown; return copy
+                }
+            } else if !pendingMachineWrites.isEmpty {
+                try controlJournal.save(ControlRecoverySnapshot(shot: nil, writes: pendingMachineWrites))
+            }
+        } catch {
+            controlRecoveryReadFailed = true
+            unreadableJournalNeedsPreservation = true
+            lastBannerMessage = tr("上次机器操作记录无法读取，已保留原文件。请连接原机后在设置中核对。", "Previous machine operation records could not be read; original files were kept. Verify in Settings.")
+        }
+    }
+
+    @discardableResult
+    func commitControlRecovery(shot: RecoveredShotIntent?, writes: [PendingMachineWrite]) -> Bool {
+        do {
+            if unreadableJournalNeedsPreservation && FileManager.default.fileExists(atPath: controlJournal.url.path) {
+                let preserved = controlJournal.url.deletingLastPathComponent().appendingPathComponent("control-recovery.unreadable-\(UUID().uuidString).json")
+                try FileManager.default.copyItem(at: controlJournal.url, to: preserved)
+                unreadableJournalNeedsPreservation = false
+            }
+            try controlJournal.save(ControlRecoverySnapshot(shot: shot, writes: writes))
+            pendingShotIntent = shot
+            pendingMachineWrites = writes
+            controlRecoveryReadFailed = false
+            return true
+        } catch {
+            controlRecoveryReadFailed = true
+            showBanner(tr("无法保存机器操作记录，已阻止新控制。请检查 iPad 剩余空间后重试。", "Could not save the operation record; new controls are blocked. Check iPad storage."))
+            return false
+        }
+    }
+
+    private func clearOwnedShotIntent() {
+        guard let intent = pendingShotIntent, intent.id == activeShotIntentId,
+              bridge.coffeeConnectionAddress?.caseInsensitiveCompare(intent.deviceId) == .orderedSame else { return }
+        if commitControlRecovery(shot: nil, writes: pendingMachineWrites) { activeShotIntentId = nil }
+    }
 
     func persistState() {
         KeychainVault.save(account: "deepseek.apiKey", secret: deepSeek.apiKey)
@@ -1913,8 +2058,16 @@ final class OpenHoyiStore: ObservableObject {
         )
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(payload) {
-            try? data.write(to: stateFileURL, options: .atomic)
+        do {
+            if unreadableStateNeedsPreservation {
+                let preserved = stateFileURL.deletingLastPathComponent().appendingPathComponent("state-v2.unreadable-\(UUID().uuidString).json")
+                try FileManager.default.copyItem(at: stateFileURL, to: preserved)
+                unreadableStateNeedsPreservation = false
+            }
+            let data = try encoder.encode(payload)
+            try data.write(to: stateFileURL, options: .atomic)
+        } catch {
+            lastBannerMessage = tr("应用数据保存失败，请检查 iPad 剩余空间。机器操作保护记录单独保留。", "Could not save app data. Check iPad storage; control recovery records are stored separately.")
         }
     }
 
@@ -1923,10 +2076,18 @@ final class OpenHoyiStore: ObservableObject {
         var legacyPassword = KeychainVault.load(account: "coffee.password")
         coffeePassword = ""
         coffeePasswordWasEdited = false
-        guard let data = try? Data(contentsOf: stateFileURL) else { return }
+        guard FileManager.default.fileExists(atPath: stateFileURL.path) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
-        guard let payload = try? decoder.decode(PersistedPayload.self, from: data) else { return }
+        let payload: PersistedPayload
+        do {
+            payload = try decoder.decode(PersistedPayload.self, from: Data(contentsOf: stateFileURL))
+        } catch {
+            controlRecoveryReadFailed = true
+            unreadableStateNeedsPreservation = true
+            lastBannerMessage = tr("上次应用记录无法读取，原文件已保留；请先核对机器状态。", "Previous app data could not be read; the original is kept. Verify machine state first.")
+            return
+        }
         customCurves = payload.customCurves
         if payload.quickSlotIds.count == 5 { quickSlotIds = payload.quickSlotIds }
         activeCurveId = payload.activeCurveId

@@ -111,7 +111,7 @@ jobs:
 
           # 2. Capture representative 12.9"/13" iPad Pro landscape graphical UI screenshots
           mkdir -p dist/screenshots
-          for MODE in home lever extract curves beans history scale ai settings dark darkextract en large narrow portrait narrowcurves narrowbeans narrowhistory narrowstart; do
+          for MODE in home lever extract curves beans history scale ai settings dark darkextract en large narrow portrait narrowcurves narrowbeans narrowhistory narrowstart recovery; do
             echo "Capturing screenshot for mode: $MODE"
             SIMCTL_CHILD_OPENHOYI_SCREENSHOT_MODE="$MODE" xcrun simctl launch "$SIM_UDID" io.openhoyi.ipad
             sleep 5

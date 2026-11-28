@@ -89,6 +89,10 @@ jobs:
           SIM_APP="iosApp/build/SimDerivedData/Build/Products/Debug-iphonesimulator/OpenHOYI.app"
           # Screenshot-only: allow programmatic rotation on iPad (the shipped Release IPA keeps multitasking enabled).
           /usr/libexec/PlistBuddy -c "Set :UIRequiresFullScreen true" "$SIM_APP/Info.plist"
+          # XCTest exercises restore/import using the host application's container.
+          # Screenshots and cold-start checks must begin with a clean simulator app,
+          # rather than test-created recipes/preferences. This is a disposable CI device.
+          xcrun simctl uninstall "$SIM_UDID" io.openhoyi.ipad || true
           xcrun simctl install "$SIM_UDID" "$SIM_APP"
 
           # 1. Cold normal launch smoke test (no demo flag)

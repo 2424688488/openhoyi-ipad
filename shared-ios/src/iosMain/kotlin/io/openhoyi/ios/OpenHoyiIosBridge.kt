@@ -243,6 +243,10 @@ class IosDeviceBridge(
     private lateinit var scaleSession: DeviceSession
     private lateinit var scaleSessionControl: ScaleSessionControl
     private lateinit var extraction: ExtractionController
+    var coffeeConnectionAddress: String? = null
+        private set
+    var scaleConnectionAddress: String? = null
+        private set
 
     private var lastReportedExtState: ExtractionState = ExtractionState.IDLE
     private var lastReportedStopReason: String? = null
@@ -416,31 +420,61 @@ class IosDeviceBridge(
     val tareStateName: String
         get() = standaloneTare.state.name
 
-    fun connectCoffee(address: String, password6Digits: String) {
+    fun coffeeConnectionBlockReason(address: String): String? = when {
+        passiveDetector.active -> "机器正在手动萃取，请停稳后再更换或连接设备"
+        !DeviceConnectionGate.mayConnectCoffee(extraction.state, coffeeControl.startAddress ?: coffeeConnectionAddress, address) ->
+            if (extraction.state == ExtractionState.OUTCOME_UNKNOWN) "上次萃取结果未确认，只能重新连接原咖啡机核对状态"
+            else "萃取进行中，请先停止并等待机器状态确认后再连接设备"
+        else -> null
+    }
+
+    fun scaleConnectionBlockReason(): String? = when {
+        passiveDetector.active -> "机器正在手动萃取，暂不能更换电子秤"
+        !DeviceConnectionGate.mayChangeScale(extraction.state) -> "萃取进行中或结果未确认，暂不能更换电子秤"
+        else -> null
+    }
+
+    fun disconnectionBlockReason(): String? = when {
+        passiveDetector.active -> "机器正在手动萃取，请停稳后再断开设备"
+        !DeviceConnectionGate.mayDisconnect(extraction.state) -> "萃取进行中或结果未确认，暂不能主动断开设备"
+        else -> null
+    }
+
+    fun connectCoffee(address: String, password6Digits: String): IosCommandResult {
+        coffeeConnectionBlockReason(address)?.let { return IosCommandResult(false, it) }
+        val auth = CoffeeAuthentication(currentPlatformDateTime(), password6Digits)
+        coffeeConnectionAddress = address
         sleepPartFirst = null
         sleepPartSecond = null
         latestIdle = null
         latestIdleAtMs = -1L
-        val auth = CoffeeAuthentication(currentPlatformDateTime(), password6Digits)
         coffeeSession.connect(address, auth)
+        return IosCommandResult(true, "已提交咖啡机连接请求")
     }
 
-    fun disconnectCoffee() {
+    fun disconnectCoffee(): IosCommandResult {
+        disconnectionBlockReason()?.let { return IosCommandResult(false, it) }
         coffeeSession.disconnect()
+        return IosCommandResult(true, "已请求断开咖啡机")
     }
 
-    fun connectScale(address: String, protocolId: String) {
+    fun connectScale(address: String, protocolId: String): IosCommandResult {
+        scaleConnectionBlockReason()?.let { return IosCommandResult(false, it) }
         val adapter = adapterForId(protocolId)
+        scaleConnectionAddress = address
         if (adapter.id != activeScaleProtocolId) {
             scaleSession.disconnect()
             scaleSession = createScaleSession(adapter)
             scaleSessionControl = ScaleSessionControl(scaleSession, standaloneTare) { scaleSampleSerial }
         }
         scaleSession.connect(address, null)
+        return IosCommandResult(true, "已提交电子秤连接请求")
     }
 
-    fun disconnectScale() {
+    fun disconnectScale(): IosCommandResult {
+        disconnectionBlockReason()?.let { return IosCommandResult(false, it) }
         scaleSession.disconnect()
+        return IosCommandResult(true, "已请求断开电子秤")
     }
 
     fun tick() {

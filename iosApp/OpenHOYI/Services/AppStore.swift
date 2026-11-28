@@ -382,6 +382,7 @@ final class OpenHoyiStore: ObservableObject {
         if !manualCoffeeDisconnect,
            ["DISCONNECTED", "FAILED"].contains(coffeeState),
            let cid = rememberedCoffeeId,
+           bridge.coffeeConnectionBlockReason(address: cid) == nil,
            let attempt = CoffeeConnectionAttempt.prepare(id: cid, name: rememberedCoffeeName,
                                                        draft: nil, credential: savedCoffeeCredential),
            bleCentral.resolvePeripheral(cid) != nil {
@@ -393,6 +394,7 @@ final class OpenHoyiStore: ObservableObject {
            ["DISCONNECTED", "FAILED"].contains(scaleState),
            let sid = rememberedScaleId,
            let proto = rememberedScaleProto,
+           bridge.scaleConnectionBlockReason() == nil,
            bleCentral.resolvePeripheral(sid) != nil {
             lastAutoReconnectAttempt = Date()
             scaleConnectionTarget = (sid, proto)
@@ -416,6 +418,10 @@ final class OpenHoyiStore: ObservableObject {
     func stopScan() { bleCentral.stopScan() }
 
     func connectCoffee(device: DiscoveredBleDevice) {
+        if let reason = bridge.coffeeConnectionBlockReason(address: device.id) {
+            showBanner(reason)
+            return
+        }
         guard let attempt = CoffeeConnectionAttempt.prepare(
             id: device.id, name: device.name,
             draft: coffeePasswordWasEdited ? coffeePassword : nil,
@@ -442,12 +448,20 @@ final class OpenHoyiStore: ObservableObject {
     }
 
     func disconnectCoffee() {
+        if let reason = bridge.disconnectionBlockReason() {
+            showBanner(reason)
+            return
+        }
         manualCoffeeDisconnect = true
         coffeeConnectionTarget = nil
         bridge.disconnectCoffee()
     }
 
     func connectScale(device: DiscoveredBleDevice) {
+        if let reason = bridge.scaleConnectionBlockReason() {
+            showBanner(reason)
+            return
+        }
         let proto = device.scaleProtocolId ?? "bookoo"
         manualScaleDisconnect = false
         scaleConnectionTarget = (device.id, proto)
@@ -457,6 +471,10 @@ final class OpenHoyiStore: ObservableObject {
     }
 
     func disconnectScale() {
+        if let reason = bridge.disconnectionBlockReason() {
+            showBanner(reason)
+            return
+        }
         manualScaleDisconnect = true
         scaleConnectionTarget = nil
         bridge.disconnectScale()

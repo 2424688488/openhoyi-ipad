@@ -13,11 +13,14 @@ import kotlin.test.assertTrue
 private class FakeLoopbackTransport : IosGattTransport {
     data class SentWrite(val gen: Long, val token: Long, val service: String, val char: String, val hex: String)
     val writes = mutableListOf<SentWrite>()
+    val connectionAddresses = mutableListOf<String>()
+    var closeCount = 0
     var lastConnect: Pair<Long, Long>? = null
     var lastDiscover: Pair<Long, Long>? = null
     var lastSubscribe: Pair<Long, Long>? = null
 
     override fun executeConnect(generation: Long, token: Long, address: String): Boolean {
+        connectionAddresses += address
         lastConnect = generation to token
         return true
     }
@@ -47,7 +50,7 @@ private class FakeLoopbackTransport : IosGattTransport {
         writes += SentWrite(generation, token, serviceUuid, characteristicUuid, hex)
         return true
     }
-    override fun close(generation: Long) = Unit
+    override fun close(generation: Long) { closeCount++ }
 }
 
 private class RecordingListener : IosBridgeListener {
@@ -96,9 +99,10 @@ class IosBridgeSmokeTest {
     fun disconnectedUnknownStopDoesNotClaimAnUnsentCommandSucceeded() {
         var nowMs = 10_000L
         val coffeeTx = FakeLoopbackTransport()
+        val scaleTx = FakeLoopbackTransport()
         val listener = RecordingListener()
         val factoryHex = "02175C0046005A3C000001F41900C8000000004D"
-        val bridge = IosDeviceBridge(coffeeTx, FakeLoopbackTransport(), listener,
+        val bridge = IosDeviceBridge(coffeeTx, scaleTx, listener,
             legacyVerifiedStartFrames = setOf(factoryHex), persistTareState = false,
             clockOverrideMs = { nowMs })
         bridge.connectCoffee("00000000-0000-0000-0000-000000000001", "123456")
@@ -125,15 +129,32 @@ class IosBridgeSmokeTest {
         assertTrue(bridge.startManagedExtraction(params, 0, 0).success)
         bridge.onCoffeeComplete(gen, coffeeTx.writes.last().token, true, "", emptyList())
         assertEquals("RUNNING", listener.extStates.last())
+        val originalAddress = requireNotNull(bridge.coffeeConnectionAddress)
+        val otherAddress = "00000000-0000-0000-0000-000000000002"
+        val closesBefore = coffeeTx.closeCount + scaleTx.closeCount
+        val connectionsBefore = coffeeTx.connectionAddresses.size + scaleTx.connectionAddresses.size
+        assertTrue(!bridge.connectCoffee(otherAddress, "123456").success)
+        assertTrue(!bridge.disconnectCoffee().success)
+        assertTrue(!bridge.connectScale(otherAddress, "bookoo").success)
+        assertTrue(!bridge.disconnectScale().success)
+        assertEquals(closesBefore, coffeeTx.closeCount + scaleTx.closeCount)
+        assertEquals(connectionsBefore, coffeeTx.connectionAddresses.size + scaleTx.connectionAddresses.size)
+        assertEquals(originalAddress, bridge.coffeeConnectionAddress)
         bridge.onCoffeeDisconnected(gen, "link lost during extraction")
         bridge.tick()
         assertEquals("OUTCOME_UNKNOWN", listener.extStates.last())
+        assertTrue(!bridge.connectCoffee(otherAddress, "123456").success)
+        assertTrue(!bridge.connectScale(otherAddress, "bookoo").success)
+        assertEquals(null, bridge.coffeeConnectionBlockReason(originalAddress))
+        assertEquals(originalAddress, bridge.coffeeConnectionAddress)
         val writesBefore = coffeeTx.writes.size
         var result: IosCommandResult? = null
         bridge.stopManagedExtraction(7) { result = it }
         assertEquals(false, requireNotNull(result).success)
         assertEquals(writesBefore, coffeeTx.writes.size, "Disconnected stop did not submit a transport write")
         assertTrue(requireNotNull(result).message.contains("尚未确认"))
+        assertTrue(bridge.connectCoffee(originalAddress, "123456").success)
+        assertEquals(originalAddress, coffeeTx.connectionAddresses.last())
     }
 
     @Test
